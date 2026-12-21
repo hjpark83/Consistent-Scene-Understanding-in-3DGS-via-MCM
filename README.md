@@ -7,13 +7,7 @@
 Official repository for our ICPR 2026 paper on Consistent Scene Understanding in reconstructed 3D space using Gaussian Splatting and 2D Segmentation Model.
 
 ### :triangular_flag_on_post: Updates
-<<<<<<< HEAD
 * ``2026/12/28``  Our work was presented as a poster at the RCV workshop, Hanyang University.
-* ``2026/12/21``  Code update: filling of pixels no SAM mask covers before MCM (`mcm.fill_unassigned`, `script/refill_masks.py`), constant-speed camera paths for videos (`--deg_per_frame`), lower RAM when saving large Gaussian models.
-* ``2026/12/19``  Code update: cross-view consistent 3D object IDs (3D consensus), part → object levels, per-view object masks and novel-view consistency videos. Benchmark results (LERF, Mip-NeRF 360, Tanks & Temples) on the project page.
-=======
-* ``2026/12/28``  Our work was presented as a poster at the RCV workshop, Hanyang University.
->>>>>>> 60e6bc00eb45b1dd0b755fd1b0288fede5c7a19e
 * ``2026/08/19``  Our work was presented as a poster at ICPR, Lyon, France.
 * ``2026/04/01``  🎉Paper accepted to ICPR 2026 (International Conference on Pattern Recognition)🎉
 * ``2026/05/14``  We released the [Environment Setting Notes](./docs/env_setting.md).
