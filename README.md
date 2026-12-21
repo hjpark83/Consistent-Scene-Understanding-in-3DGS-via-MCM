@@ -7,7 +7,7 @@
 Official repository for our ICPR 2026 paper on Consistent Scene Understanding in reconstructed 3D space using Gaussian Splatting and 2D Segmentation Model.
 
 ### :triangular_flag_on_post: Updates
-* ``2026/12/28``  Our work was presented as a poster at the RCV workshop.
+* ``2026/12/28``  Our work was presented as a poster at the RCV workshop, Hanyang University.
 * ``2026/08/19``  Our work was presented as a poster at ICPR, Lyon, France.
 * ``2026/04/01``  🎉Paper accepted to ICPR 2026 (International Conference on Pattern Recognition)🎉
 * ``2026/05/14``  We released the [Environment Setting Notes](./docs/env_setting.md).
