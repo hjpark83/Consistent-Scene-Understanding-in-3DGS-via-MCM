@@ -1,291 +1,106 @@
 #!/bin/bash
-
-################################################################################
-# Full Pipeline: Depth-Aware Feature-Field 3D Gaussian Splatting
-# This script runs the complete pipeline from COLMAP to final rendering
-################################################################################
-
-set -e  # Exit on error
-
-section() {
-    echo ""
-    echo "[MCM] $1"
-}
-
-info() {
-    echo "  $1"
-}
-
-# ============================================================================
-# Configuration
+# ConsisGS full pipeline:
+#   depth maps -> MCM masks -> 3DGS + feature field -> 3D consensus IDs -> object level -> per-view masks / viewer / video
 #
-# Usage:
-#   bash script/run_full_pipeline.sh --config config/pipeline/base.yaml <dataset> [data_dir] [output_base]
-# ============================================================================
+#   GPU_ID=0 bash script/run_full_pipeline.sh --config config/pipeline/base.yaml <scene> [data_dir] [output_dir] [extra consensus args]
+#
+# Hyperparameters come from config/pipeline/base.yaml with the --config file deep-merged on top
+# (script/load_pipeline_config.py). Finished stages are reused; FORCE_FEATURE_FIELD=1 / FORCE_TRAIN=1 rebuild them.
+set -e
+log() { echo -e "\n[ConsisGS] $*"; }
 
-PIPELINE_CONFIG=""
-if [ "${1:-}" = "--config" ]; then
-    if [ -z "${2:-}" ]; then
-        echo "Error: --config requires a YAML/JSON config path"
-        exit 1
-    fi
-    PIPELINE_CONFIG=$2
-    shift 2
+if [ "${1:-}" != "--config" ] || [ -z "${2:-}" ]; then
+    echo "usage: bash script/run_full_pipeline.sh --config <config.yaml|json> <scene> [data_dir] [output_dir]"
+    exit 1
 fi
-
-# All hyperparameter values come from config/pipeline/base.yaml, with the
-# scene config (--config) deep-merged on top. See load_pipeline_config.py.
-# A GPU_ID set in the environment before the script runs wins over the YAML.
+CONFIG=$2
+shift 2
 ENV_GPU_ID=${GPU_ID:-}
-if [ -n "${PIPELINE_CONFIG}" ]; then
-    eval "$(python script/load_pipeline_config.py "${PIPELINE_CONFIG}")"
-else
-    eval "$(python script/load_pipeline_config.py)"
-fi
-GPU_ID=${ENV_GPU_ID:-${GPU_ID:-1}}
+eval "$(python script/load_pipeline_config.py "${CONFIG}")"
+GPU_ID=${ENV_GPU_ID:-${GPU_ID:-0}}
 
-# Positional args: <dataset> [data_dir] [output_base]. 
-DATASET_NAME=${1:-${DATASET_NAME:-"table"}}
-DATA_DIR=${2:-${DATA_DIR:-"data/${DATASET_NAME}"}}
-OUTPUT_BASE=${3:-${OUTPUT_BASE:-"output/${DATASET_NAME}"}}
-ASSIGN_EXTRA_ARGS=("${@:4}")
+SCENE=${1:-${DATASET_NAME:?scene name required}}
+DATA_DIR=${2:-${DATA_DIR:-data/${SCENE}}}
+OUT=${3:-${OUTPUT_BASE:-output/${SCENE}}}
+EXTRA_ARGS=("${@:4}")
 
-# CUDA_DEVICE_ORDER has no YAML key; keep its default here.
-CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-"PCI_BUS_ID"}
+IMAGE_DIR=${DATA_DIR}/images
+DEPTH_DIR=cache/depth_maps/${SCENE}
+DINO_DIR=cache/dino_features/${SCENE}
+FF_DIR=${OUT}/feature_field
+MODEL=${OUT}/depth_aware
+IDS=${MODEL}/consensus
+RES_ARGS=${TRAIN_RESOLUTION:+-r ${TRAIN_RESOLUTION}}
 
-TRAIN_RESOLUTION_ARGS=""
-if [ -n "${TRAIN_RESOLUTION}" ]; then
-    TRAIN_RESOLUTION_ARGS="-r ${TRAIN_RESOLUTION}"
-fi
+export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+export MAX_INIT_POINTS MCM_FEATURE_WEIGHT MCM_DEPTH_WEIGHT MCM_EDGE_PENALTY MCM_DEPTH_BOUNDARY_WEIGHT \
+       MCM_DEPTH_DIFF_THRESHOLD MCM_DEPTH_AFFINITY_SIGMA2 MCM_MERGE_SCORE_THRESHOLD MCM_MAX_MERGE_ITERATIONS \
+       MCM_CONTAINMENT_RATIO MCM_CONTAINMENT_FEATURE
+[ "${MCM_FILL_UNASSIGNED:-0}" = "1" ] && export MCM_FILL_UNASSIGNED   # only when on: keeps existing MCM stamps valid
+export CUDA_VISIBLE_DEVICES=$(python script/resolve_cuda_device.py "${GPU_ID}")
 
-export CUDA_DEVICE_ORDER
-export MAX_INIT_POINTS
-export MCM_FEATURE_WEIGHT
-export MCM_DEPTH_WEIGHT
-export MCM_EDGE_PENALTY
-export MCM_DEPTH_BOUNDARY_WEIGHT
-export MCM_DEPTH_DIFF_THRESHOLD
-export MCM_DEPTH_AFFINITY_SIGMA2
-export MCM_MERGE_SCORE_THRESHOLD
-export MCM_MAX_MERGE_ITERATIONS
-export MCM_CONTAINMENT_RATIO
-export MCM_CONTAINMENT_FEATURE
-export MASK_MATCH_THRESHOLD
-export MASK_MATCH_MAX_VIEW_GAP
-export MASK_MATCH_TOPK
+[ -d "${DATA_DIR}/sparse" ] && [ -d "${IMAGE_DIR}" ] || { echo "Error: ${DATA_DIR} needs images/ and sparse/"; exit 1; }
+NUM_IMAGES=$(ls "${IMAGE_DIR}" | grep -ciE '\.(jpg|jpeg|png)$' || true)
+log "scene=${SCENE} images=${NUM_IMAGES} data=${DATA_DIR} output=${OUT} gpu=${CUDA_VISIBLE_DEVICES}"
 
-# Derived paths
-IMAGE_DIR="${DATA_DIR}/images"
-SPARSE_DIR="${DATA_DIR}/sparse"
-DEPTH_CACHE_DIR="cache/depth_maps/${DATASET_NAME}"
-DINO_CACHE_DIR="cache/dino_features/${DATASET_NAME}"
-FEATURE_FIELD_DIR="${OUTPUT_BASE}/feature_field"
-MODEL_DIR="${OUTPUT_BASE}/depth_aware"
-RENDER_ROOT=${RENDER_ROOT:-"${OUTPUT_BASE}/render"}
-TRAIN_CONFIG_FILE=${PIPELINE_CONFIG}
-
-section "Pipeline start"
-info "data=${DATA_DIR}"
-info "output=${OUTPUT_BASE}"
-info "iterations=${ITERATIONS}"
-
-CUDA_VISIBLE_DEVICES=${GPU_ID}
-
-# ============================================================================
-# Step 1: Verify COLMAP data
-# ============================================================================
-
-section "1/9 Verify COLMAP data"
-
-if [ ! -d "${SPARSE_DIR}" ]; then
-    echo "❌ Error: COLMAP sparse directory not found: ${SPARSE_DIR}"
-    exit 1
+# ----------------------------------------------------------------------------- 1. depth
+log "1/6 Depth maps (Depth Anything V2)"
+if ! ls "${DEPTH_DIR}"/*.npy > /dev/null 2>&1; then
+    python script/precompute_depth_maps.py --image-dir "${IMAGE_DIR}" --output-dir "${DEPTH_DIR}" --device "${DEPTH_DEVICE:-cuda}"
 fi
 
-if [ ! -d "${IMAGE_DIR}" ]; then
-    echo "❌ Error: Images directory not found: ${IMAGE_DIR}"
-    exit 1
+# ----------------------------------------------------------------------------- 2. MCM
+# The masks are only valid for the MCM parameters / code that made them: a stamp records both and
+# a mismatch forces a rebuild.
+log "2/6 MCM mask refinement"
+STAMP_FILE=${FF_DIR}/mcm_config_stamp.txt
+STAMP=$(env | grep -E '^MCM_' | sort
+        echo "SAM_CHECKPOINT=${SAM_CHECKPOINT}"
+        echo "SEGMENTATION_TREE=$(git rev-parse HEAD:segmentation 2>/dev/null || echo unknown)" \
+             "dirty=$(git status --porcelain -- segmentation utils/dino_utils.py 2>/dev/null | wc -l)")
+NUM_MASKS=$(ls "${FF_DIR}"/*.npz 2>/dev/null | wc -l)
+if [ "${RUN_FEATURE_FIELD:-1}" = "1" ] && { [ "${FORCE_FEATURE_FIELD:-0}" = "1" ] || [ "${NUM_MASKS}" -lt "${NUM_IMAGES}" ] \
+        || { [ -f "${STAMP_FILE}" ] && [ "$(cat "${STAMP_FILE}")" != "${STAMP}" ]; }; }; then
+    rm -f "${FF_DIR}"/*.npz "${STAMP_FILE}"
+    python script/run_feature_field_segmentation.py --image-dir "${IMAGE_DIR}" --output-dir "${FF_DIR}" \
+        --sam-checkpoint "${SAM_CHECKPOINT}" --dino-cache-dir "${DINO_DIR}" --depth-cache-dir "${DEPTH_DIR}"
+    echo "${STAMP}" > "${STAMP_FILE}"
 fi
 
-NUM_IMAGES=$(ls ${IMAGE_DIR}/*.{jpg,png,JPG,PNG} 2>/dev/null | wc -l)
-info "images=${NUM_IMAGES}"
-
-# ============================================================================
-# Step 2: Precompute depth maps
-# ============================================================================
-
-section "2/9 Precompute depth maps"
-
-if [ -d "${DEPTH_CACHE_DIR}" ] && [ "$(ls -A ${DEPTH_CACHE_DIR}/*.npy 2>/dev/null | wc -l)" -gt 0 ]; then
-    info "depth cache exists: ${DEPTH_CACHE_DIR}"
-else
-    CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python script/precompute_depth_maps.py \
-        --image-dir ${IMAGE_DIR} \
-        --output-dir ${DEPTH_CACHE_DIR} \
-        --device ${DEPTH_DEVICE}
+# ----------------------------------------------------------------------------- 3. 3DGS
+log "3/6 3DGS + feature field (${ITERATIONS} iterations)"
+if [ "${FORCE_TRAIN:-0}" = "1" ] || [ ! -f "${MODEL}/point_cloud/iteration_${ITERATIONS}/point_cloud.ply" ]; then
+    RESUME=()
+    LAST=$(ls "${MODEL}"/chkpnt_auto_*.pth 2>/dev/null | sed -E 's/.*_([0-9]+)\.pth/\1 &/' | sort -n | tail -1 | cut -d' ' -f2)
+    [ "${FORCE_TRAIN:-0}" != "1" ] && [ -n "${LAST}" ] && RESUME=(--start_checkpoint "${LAST}")
+    python train.py -s "${DATA_DIR}" -m "${MODEL}" --iterations "${ITERATIONS}" ${RES_ARGS} \
+        --feature_field_dir "${FF_DIR}" --config_file "${CONFIG}" "${RESUME[@]}"
 fi
 
-info "depth=${DEPTH_CACHE_DIR}"
+# ----------------------------------------------------------------------------- 4. 3D IDs
+log "4/6 3D consensus object IDs"
+python script/assign_consensus_ids.py -s "${DATA_DIR}" -m "${MODEL}" --iteration "${ITERATIONS}" \
+    --feature_field_dir "${FF_DIR}" --tau "${CONSENSUS_TAU}" \
+    --zbuffer_abs_tolerance "${ZBUFFER_ABS_TOLERANCE}" --zbuffer_rel_tolerance "${ZBUFFER_REL_TOLERANCE}" \
+    --overwrite_point_cloud "${EXTRA_ARGS[@]}"
 
-# ============================================================================
-# Step 3: Feature-field segmentation
-# ============================================================================
+# ----------------------------------------------------------------------------- 5. object level
+log "5/6 Object level (multi-granularity SAM masks)"
+python script/sam_hierarchy.py -s "${DATA_DIR}" --views_from "${IDS}/view_labels.json" \
+    --out_dir "${OUT}/sam_hierarchy" --checkpoint "${SAM_CHECKPOINT}" --device cuda
+python script/object_level_ids.py -s "${DATA_DIR}" -m "${MODEL}" --iteration "${ITERATIONS}" --hierarchy_dir "${OUT}/sam_hierarchy"
 
-section "3/9 MCM feature-field segmentation"
+# ----------------------------------------------------------------------------- 6. outputs
+log "6/6 Per-view object masks, viewer models, view-consistency video"
+python script/write_object_masks.py -s "${DATA_DIR}" -m "${MODEL}" --iteration "${ITERATIONS}" --feature_field_dir "${FF_DIR}" \
+    --mask_ids_npy "${IDS}/part_ids.npy" --coarse_ids_npy "${IDS}/object_ids.npy" --labels_npy "${IDS}/view_labels.npy" \
+    --fuse --complete --out_dir "${OUT}/object_masks" --video "${OUT}/object_masks/views.mp4"
+python script/export_object_viewer_model.py -s "${DATA_DIR}" -m "${MODEL}" --iteration "${ITERATIONS}" \
+    --feature_field_dir "${FF_DIR}" --mask_ids_npy "${IDS}/object_ids.npy" --labels_npy "${IDS}/view_labels.npy" \
+    --output_root "${OUT}/object_viewer"
+python script/make_consistency_video.py -s "${DATA_DIR}" -m "${MODEL}" --iteration "${ITERATIONS}" --feature_field_dir "${FF_DIR}" \
+    --ids "${IDS}/object_ids.npy" --labels "${IDS}/view_labels.npy" \
+    --path "${VIDEO_PATH:-interp}" --frames "${VIDEO_FRAMES:-240}" --out "${OUT}/consistency.mp4"
 
-FEATURE_FIELD_COUNT=$(ls -A ${FEATURE_FIELD_DIR}/*.npz 2>/dev/null | wc -l)
-
-if [ "${RUN_FEATURE_FIELD}" = "0" ]; then
-    info "skipped (RUN_FEATURE_FIELD=0), files=${FEATURE_FIELD_COUNT}/${NUM_IMAGES}"
-elif [ -d "${FEATURE_FIELD_DIR}" ] && [ "${FEATURE_FIELD_COUNT}" -ge "${NUM_IMAGES}" ]; then
-    info "feature field cache exists: ${FEATURE_FIELD_COUNT}/${NUM_IMAGES}"
-else
-    CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python script/run_feature_field_segmentation.py \
-        --image-dir ${IMAGE_DIR} \
-        --output-dir ${FEATURE_FIELD_DIR} \
-        --sam-checkpoint ${SAM_CHECKPOINT} \
-        --dino-cache-dir ${DINO_CACHE_DIR} \
-        --depth-cache-dir ${DEPTH_CACHE_DIR}
-fi
-
-info "feature_field=${FEATURE_FIELD_DIR}"
-
-# ============================================================================
-# Step 4: Check pipeline config
-# ============================================================================
-
-section "4/9 Check dataset config"
-
-if [ -z "${TRAIN_CONFIG_FILE}" ]; then
-    echo "Error: run_full_pipeline.sh requires --config config/pipeline/base.yaml or a scene config"
-    exit 1
-elif [ ! -f "${TRAIN_CONFIG_FILE}" ]; then
-    echo "Error: pipeline config not found: ${TRAIN_CONFIG_FILE}"
-    exit 1
-else
-    info "config=${TRAIN_CONFIG_FILE}"
-fi
-
-# ============================================================================
-# Step 5: Train 3D Gaussian Splatting with feature-field
-# ============================================================================
-
-section "5/9 Train 3DGS"
-
-POINT_CLOUD_FILE="${MODEL_DIR}/point_cloud/iteration_${ITERATIONS}/point_cloud.ply"
-CHECKPOINT_FILE="${MODEL_DIR}/chkpnt_auto_${ITERATIONS}.pth"
-TRAIN_CACHE_EXISTS=0
-if [ -f "${POINT_CLOUD_FILE}" ] || [ -f "${CHECKPOINT_FILE}" ]; then
-    TRAIN_CACHE_EXISTS=1
-fi
-
-if [ "${FORCE_TRAIN}" = "1" ] || [ "${TRAIN_CACHE_EXISTS}" != "1" ]; then
-    CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python train.py \
-        -s ${DATA_DIR} \
-        -m ${MODEL_DIR} \
-        --iterations ${ITERATIONS} \
-        ${TRAIN_RESOLUTION_ARGS} \
-        --feature_field_dir ${FEATURE_FIELD_DIR} \
-        --config_file ${TRAIN_CONFIG_FILE}
-else
-    info "training cache exists"
-    info "point_cloud=${POINT_CLOUD_FILE}"
-    info "set FORCE_TRAIN=1 to retrain"
-fi
-
-info "model=${MODEL_DIR}"
-
-# ============================================================================
-# Step 6: Assign 3D mask IDs from refined 2D masks
-# ============================================================================
-
-section "6/9 Assign 3D mask IDs"
-
-if [ "${RUN_MASK_ID_ASSIGN}" = "1" ]; then
-    if [ "${#ASSIGN_EXTRA_ARGS[@]}" -gt 0 ]; then
-        info "assign_extra_args=${ASSIGN_EXTRA_ARGS[*]}"
-    fi
-    CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python script/assign_mask_ids_to_point_cloud.py \
-        -s ${DATA_DIR} \
-        -m ${MODEL_DIR} \
-        ${TRAIN_RESOLUTION_ARGS} \
-        --iteration ${ITERATIONS} \
-        --feature_field_dir ${FEATURE_FIELD_DIR} \
-        --feature_field_matching_threshold ${MASK_MATCH_THRESHOLD} \
-        --matching_max_view_gap ${MASK_MATCH_MAX_VIEW_GAP} \
-        --matching_topk_per_mask ${MASK_MATCH_TOPK} \
-        --zbuffer_abs_tolerance ${ZBUFFER_ABS_TOLERANCE} \
-        --zbuffer_rel_tolerance ${ZBUFFER_REL_TOLERANCE} \
-        --overwrite_point_cloud \
-        --no_smooth_features_by_mask \
-        "${ASSIGN_EXTRA_ARGS[@]}"
-else
-    info "skipped (RUN_MASK_ID_ASSIGN=${RUN_MASK_ID_ASSIGN})"
-fi
-
-info "mask_id_ply=${POINT_CLOUD_FILE}"
-
-# ============================================================================
-# Step 7: Render with mask-refinement visualizations
-# ============================================================================
-
-section "7/9 Render mask refinement results"
-
-CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python render/mask_refinement.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    ${TRAIN_RESOLUTION_ARGS} \
-    --iteration ${ITERATIONS} \
-    --render_root ${RENDER_ROOT} \
-    --skip_test
-
-info "mask_refinement=${RENDER_ROOT}/mask_refinement/train/ours_${ITERATIONS}"
-
-# ============================================================================
-# Step 8: Visualize 3D mask IDs
-# ============================================================================
-
-section "8/9 Render global mask IDs"
-
-CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python render/object_editing.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    ${TRAIN_RESOLUTION_ARGS} \
-    --iteration ${ITERATIONS} \
-    --feature_field_dir ${FEATURE_FIELD_DIR} \
-    --feature_field_matching_threshold ${MASK_MATCH_THRESHOLD} \
-    --feature_field_matching_max_view_gap ${MASK_MATCH_MAX_VIEW_GAP} \
-    --feature_field_matching_topk_per_mask ${MASK_MATCH_TOPK} \
-    --render_root ${RENDER_ROOT} \
-    --global_id_source mapping \
-    --mode visualize
-
-info "global_masks=${RENDER_ROOT}/global_mask_ids/ours_${ITERATIONS}"
-
-# ============================================================================
-# Step 9: Optionally render PCA Gaussian feature field
-# ============================================================================
-
-section "9/9 Feature outputs"
-
-# View-consistent feature preview: fixed global PCA basis (shared across views)
-# + global mask IDs colored by a fixed per-object palette, so each object keeps
-# the same false color in every view. Step 8 must have produced global_mask_ids.
-CUDA_VISIBLE_DEVICES=${RESOLVED_GPU_ID} python render/features.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    ${TRAIN_RESOLUTION_ARGS} \
-    --iteration ${ITERATIONS} \
-    --projection pca \
-    --render_root ${RENDER_ROOT} \
-    --mask_guidance_source global \
-    --object_palette_guidance \
-    --skip_test
-
-python script/export_feature_viewer_model.py \
-    -m ${MODEL_DIR} \
-    --iteration ${ITERATIONS} \
-    --output_model ${RENDER_ROOT}/feature_viewer_model \
-    --prototype_blend 0.45
-
-section "Complete"
+log "Done: ${OUT}/{object_masks,object_viewer,consistency.mp4}"

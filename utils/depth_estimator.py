@@ -1,5 +1,4 @@
 import torch
-import torch.nn as nn
 import numpy as np
 from PIL import Image
 import cv2
@@ -31,8 +30,6 @@ class DINOv2DepthEstimator:
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)
 
-        H, W = image.size[1], image.size[0]
-
         return self._estimate_depth_anything_v2(image)
 
     def _estimate_depth_anything_v2(self, image):
@@ -43,24 +40,6 @@ class DINOv2DepthEstimator:
             depth = cv2.resize(depth, (image.size[0], image.size[1]), interpolation=cv2.INTER_LINEAR)
         depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8)
         return depth
-
-    def compute_depth_gradients(self, depth_map, sigma=1.0):
-        depth_smooth = cv2.GaussianBlur(depth_map, (0, 0), sigma)
-
-        grad_x = cv2.Sobel(depth_smooth, cv2.CV_64F, 1, 0, ksize=3)
-        grad_y = cv2.Sobel(depth_smooth, cv2.CV_64F, 0, 1, ksize=3)
-
-        grad_mag = np.sqrt(grad_x**2 + grad_y**2)
-        grad_mag = (grad_mag - grad_mag.min()) / (grad_mag.max() - grad_mag.min() + 1e-8)
-
-        return grad_mag
-
-    def find_depth_boundaries(self, depth_map, threshold=0.1):
-        grad_mag = self.compute_depth_gradients(depth_map)
-        boundaries = grad_mag > threshold
-
-        return boundaries
-
 
 if __name__ == "__main__":
     estimator = DINOv2DepthEstimator(method='depth_anything_v2', device='cuda')

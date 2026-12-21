@@ -12,13 +12,12 @@
 from setuptools import setup
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension
 import os
-os.path.dirname(os.path.abspath(__file__))
+import sys
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-CONDA_PREFIX = os.environ.get("CONDA_PREFIX", "/home/cv/anaconda3")
+CONDA_PREFIX = os.environ.get("CONDA_PREFIX", sys.prefix)
 CUDA_LIBRARY_DIRS = [
     os.path.join(ROOT_DIR, "cuda_lib"),
     os.path.join(CONDA_PREFIX, "lib"),
-    "/home/cv/anaconda3/lib",
 ]
 
 setup(

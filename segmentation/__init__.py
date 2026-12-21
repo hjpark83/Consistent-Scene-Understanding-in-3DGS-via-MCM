@@ -1,15 +1,15 @@
 from .edge_utils import CannyEdgeDetector, LoGEdgeDetector
-from .mask_feature_dataset import MaskFeatureViewData, load_feature_field_directory
+from .feature_field_dataset import FeatureFieldViewData, load_feature_field_directory
 from .visualization import save_feature_field_visualizations
 from .dino_cache import load_feature_from_cache, save_feature_to_cache
 
 __all__ = [
-    "MaskFeatureConfig",
-    "MaskFeaturePipeline",
+    "FeatureFieldConfig",
+    "FeatureFieldPipeline",
     "SAMMaskGenerator",
     "CannyEdgeDetector",
     "LoGEdgeDetector",
-    "MaskFeatureViewData",
+    "FeatureFieldViewData",
     "load_feature_field_directory",
     "save_feature_field_visualizations",
     "load_feature_from_cache",
@@ -18,10 +18,10 @@ __all__ = [
 
 
 def __getattr__(name):
-    if name in {"MaskFeatureConfig", "MaskFeaturePipeline"}:
-        from .mask_feature_pipeline import MaskFeatureConfig, MaskFeaturePipeline
+    if name in {"FeatureFieldConfig", "FeatureFieldPipeline"}:
+        from .feature_field_pipeline import FeatureFieldConfig, FeatureFieldPipeline
 
-        return {"MaskFeatureConfig": MaskFeatureConfig, "MaskFeaturePipeline": MaskFeaturePipeline}[name]
+        return {"FeatureFieldConfig": FeatureFieldConfig, "FeatureFieldPipeline": FeatureFieldPipeline}[name]
     if name == "SAMMaskGenerator":
         from .sam_refiner import SAMMaskGenerator
 

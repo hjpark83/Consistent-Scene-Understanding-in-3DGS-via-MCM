@@ -56,6 +56,7 @@ def _list_image_files(images_folder):
 
 
 def _resolve_colmap_image_path(images_folder, colmap_name, camera_index, image_files):
+    """Resolve renamed image files while keeping deterministic COLMAP order."""
     basename = os.path.basename(colmap_name)
     exact_path = os.path.join(images_folder, basename)
     if os.path.exists(exact_path):

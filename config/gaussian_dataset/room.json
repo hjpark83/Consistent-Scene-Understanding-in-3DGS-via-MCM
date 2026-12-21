@@ -1,0 +1,32 @@
+{
+    "_comment": "Config for room dataset",
+
+    "densify_until_iter": 15000,
+    "densify_grad_threshold": 0.0002,
+    "num_classes": 256,
+
+    "reg3d_interval": 5,
+    "reg3d_k": 5,
+    "reg3d_lambda_val": 2.0,
+    "reg3d_max_points": 100000,
+    "reg3d_sample_size": 1000,
+    "lambda_semantic": 1.0,
+    "lambda_feature_reg": 0.01,
+    "feature_field_variance": 0.05,
+    "feature_field_variance_alpha": 2.0,
+    "feature_field_min_views": 2,
+    "feature_field_matching_threshold": 0.7,
+    "feature_field_same_view_matching_threshold": -1.0,
+    "use_improved_matching": true,
+    "use_multiview_refinement": false,
+    "min_consensus_views": 2,
+    "filter_mask_ids_by_reliability": false,
+    "feature_field_matching_max_view_gap": 10,
+    "feature_field_matching_topk_per_mask": 3,
+    "feature_field_matching_one_to_one": true,
+    "normalize_merge_score": true,
+
+    "opacity_reset_interval": 3000,
+    "percent_dense": 0.01,
+    "densification_interval": 100
+}

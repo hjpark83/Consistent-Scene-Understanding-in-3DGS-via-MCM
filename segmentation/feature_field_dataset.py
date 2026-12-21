@@ -8,27 +8,34 @@ import numpy as np
 import torch
 
 
-def _build_label_map(masks: np.ndarray, areas: Optional[np.ndarray] = None) -> np.ndarray:
+def build_label_map(masks: np.ndarray, areas: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Flatten a (possibly overlapping) mask stack into an (H, W) index map.
+
+    Masks are painted from largest to smallest so a smaller mask lying on top
+    of a broader one (an object on a table, a part SAM kept separate) stays
+    visible. The result is independent of the order in which MCM emitted the
+    regions; previously merged regions (appended last) overwrote everything
+    beneath them and could hide whole masks. -1 marks pixels with no mask.
+    """
     if masks.size == 0:
         raise ValueError("Cannot build label map from empty mask stack.")
 
     num_masks, height, width = masks.shape
+    if areas is None:
+        areas = masks.reshape(num_masks, -1).sum(axis=1)
+    areas = np.asarray(areas)
+
     label_map = np.full((height, width), fill_value=-1, dtype=np.int32)
-
-    if areas is None or len(areas) != num_masks:
-        order = range(num_masks)
-    else:
-        order = np.argsort(areas)[::-1]  # large regions first
-
-    for idx in order:
-        mask = masks[idx]
-        label_map[mask] = idx
+    # Stable sort so equal-area masks keep a deterministic (index) order.
+    for idx in np.argsort(-areas, kind="stable"):
+        label_map[masks[idx]] = int(idx)
 
     return label_map
 
 
 @dataclass
-class MaskFeatureViewData:
+class FeatureFieldViewData:
     image_name: str
     height: int
     width: int
@@ -37,7 +44,6 @@ class MaskFeatureViewData:
     areas: torch.Tensor  # (N,)
     bboxes: torch.Tensor  # (N, 4)
     edge_map: torch.Tensor  # (H, W)
-    mask_weights: torch.Tensor  # (N,)
     source_ids: Optional[torch.Tensor] = None  # (N, K) or None
     metadata: Dict[str, object] = field(default_factory=dict)
 
@@ -58,7 +64,6 @@ class MaskFeatureViewData:
             "features": self.features.to(device, non_blocking=True),
             "areas": self.areas.to(device, non_blocking=True),
             "bboxes": self.bboxes.to(device, non_blocking=True),
-            "mask_weights": self.mask_weights.to(device, non_blocking=True),
         }
         if self.source_ids is not None:
             cache["source_ids"] = self.source_ids.to(device, non_blocking=True)
@@ -67,7 +72,7 @@ class MaskFeatureViewData:
         return cache
 
     @classmethod
-    def from_npz(cls, path: Path) -> "MaskFeatureViewData":
+    def from_npz(cls, path: Path) -> "FeatureFieldViewData":
         data = np.load(path, allow_pickle=True)
 
         masks = data["masks"].astype(bool)
@@ -76,14 +81,6 @@ class MaskFeatureViewData:
         bboxes = data["bboxes"].astype(np.int32)
         edge_map = data["edge_map"].astype(np.float32)
         source_ids = data["source_ids"].astype(np.int32) if "source_ids" in data else None
-        if "mask_weights" in data:
-            mask_weights = data["mask_weights"].astype(np.float32)
-            if mask_weights.shape[0] != features.shape[0]:
-                raise ValueError(
-                    f"mask_weights length {mask_weights.shape[0]} does not match masks {features.shape[0]} in {path}"
-                )
-        else:
-            mask_weights = np.ones((features.shape[0],), dtype=np.float32)
         image_name = str(data["image_name"]) if "image_name" in data else path.stem
 
         if masks.size == 0:
@@ -92,7 +89,7 @@ class MaskFeatureViewData:
             label_map = np.full((height, width), fill_value=-1, dtype=np.int32)
         else:
             _, height, width = masks.shape
-            label_map = _build_label_map(masks, areas)
+            label_map = build_label_map(masks, areas)
 
         return cls(
             image_name=image_name,
@@ -103,18 +100,17 @@ class MaskFeatureViewData:
             areas=torch.from_numpy(areas.copy()),
             bboxes=torch.from_numpy(bboxes.copy()),
             edge_map=torch.from_numpy(edge_map.copy()),
-            mask_weights=torch.from_numpy(mask_weights.copy()),
             source_ids=torch.from_numpy(source_ids.copy()) if source_ids is not None else None,
             metadata={"path": str(path)},
         )
 
 
-def load_mask_feature_directory(directory: Path) -> Dict[str, MaskFeatureViewData]:
-    views: Dict[str, MaskFeatureViewData] = {}
+def load_feature_field_directory(directory: Path) -> Dict[str, FeatureFieldViewData]:
+    views: Dict[str, FeatureFieldViewData] = {}
     npz_files: Iterable[Path] = sorted(directory.glob("*.npz"))
 
     for npz_path in npz_files:
-        view = MaskFeatureViewData.from_npz(npz_path)
+        view = FeatureFieldViewData.from_npz(npz_path)
         views[view.image_name] = view
 
     return views

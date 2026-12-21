@@ -12,7 +12,6 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
-from scipy.spatial import cKDTree
 
 
 def chunked_knn_indices(query, reference, k, chunk_size=None):
@@ -35,19 +34,6 @@ def chunked_knn_indices(query, reference, k, chunk_size=None):
 
 def l1_loss(network_output, gt):
     return torch.abs((network_output - gt)).mean()
-
-def masked_l1_loss(network_output, gt, mask):
-    mask = mask.float()[None,:,:].repeat(gt.shape[0],1,1)
-    loss = torch.abs((network_output - gt)) * mask
-    loss = loss.sum() / mask.sum()
-    return loss
-
-def weighted_l1_loss(network_output, gt, weight):
-    loss = torch.abs((network_output - gt)) * weight
-    return loss.mean()
-
-def l2_loss(network_output, gt):
-    return ((network_output - gt) ** 2).mean()
 
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
@@ -123,175 +109,6 @@ def loss_cls_3d(features, predictions, k=5, lambda_val=2.0, max_points=200000, s
     normalized_loss = loss / num_classes
 
     return lambda_val * normalized_loss
-
-def semantic_cohesion_loss(
-    gaussians_xyz,
-    identity_encoding,
-    dino_features,
-    k=10,
-    spatial_threshold=0.5,
-    lambda_val=1.0,
-    reliability_weights=None,
-):
-    
-    N = gaussians_xyz.shape[0]
-
-    max_samples = 5000  # Further reduced (Gaussians grow during training)
-    if reliability_weights is not None:
-        reliability_weights = reliability_weights.detach()
-
-    if N > max_samples:
-        sample_indices = torch.randperm(N, device='cuda')[:max_samples]
-        sample_xyz = gaussians_xyz[sample_indices]
-        sample_identity = identity_encoding[sample_indices]
-        sample_dino = dino_features[sample_indices]
-        sample_weights = reliability_weights[sample_indices] if reliability_weights is not None else None
-    else:
-        sample_xyz = gaussians_xyz
-        sample_identity = identity_encoding
-        sample_dino = dino_features
-        sample_indices = torch.arange(N, device='cuda')
-        sample_weights = reliability_weights if reliability_weights is not None else None
-
-    N_sample = sample_xyz.shape[0]
-
-    # 1. Find k-NN in 3D space
-    batch_size = 1000  # Further reduced from 2K
-    topk_indices_list = []
-    topk_dists_list = []
-
-    for i in range(0, N_sample, batch_size):
-        end_i = min(i + batch_size, N_sample)
-        batch_xyz = sample_xyz[i:end_i]
-
-        # Compute distances for this batch
-        dists_batch = torch.cdist(batch_xyz, gaussians_xyz)  # (batch, N)
-
-        # Get k nearest neighbors
-        topk_dists_batch, topk_indices_batch = dists_batch.topk(k+1, largest=False, dim=1)
-        topk_indices_list.append(topk_indices_batch[:, 1:])  # Exclude self
-        topk_dists_list.append(topk_dists_batch[:, 1:])
-
-        del dists_batch, topk_dists_batch, topk_indices_batch
-        torch.cuda.empty_cache()
-
-    topk_indices = torch.cat(topk_indices_list, dim=0)  # (N_sample, k)
-    topk_dists = torch.cat(topk_dists_list, dim=0)  # (N_sample, k)
-
-    # Filter by spatial threshold
-    spatial_mask = topk_dists < spatial_threshold  # (N_sample, k)
-
-    # 2. Compute DINO feature similarity
-    # Normalize features for cosine similarity
-    sample_dino_norm = F.normalize(sample_dino, p=2, dim=1)  # (N_sample, D_dino)
-    all_dino_norm = F.normalize(dino_features, p=2, dim=1)  # (N, D_dino)
-
-    # Gather neighbor DINO features
-    neighbor_dino = all_dino_norm[topk_indices]  # (N_sample, k, D_dino)
-    neighbor_weights = reliability_weights[topk_indices] if reliability_weights is not None else None
-
-    # Cosine similarity with neighbors
-    dino_similarity = torch.sum(
-        sample_dino_norm.unsqueeze(1) * neighbor_dino,  # (N_sample, k, D_dino)
-        dim=2
-    )  # (N_sample, k)
-
-    # 3. Select semantically similar neighbors
-    # High DINO similarity = same object
-    semantic_mask = dino_similarity > 0.7  # Threshold for semantic similarity
-
-    # Combined mask: spatially close AND semantically similar
-    valid_mask = spatial_mask & semantic_mask  # (N_sample, k)
-
-    if valid_mask.sum() == 0:
-        return torch.tensor(0.0).cuda()
-
-    if sample_weights is not None:
-        pair_weights = sample_weights.unsqueeze(1) * neighbor_weights
-    else:
-        pair_weights = None
-
-    # 4. Compute identity encoding similarity
-    # Normalize identity encodings
-    sample_identity_norm = F.normalize(sample_identity, p=2, dim=1)  # (N_sample, D_id)
-    all_identity_norm = F.normalize(identity_encoding, p=2, dim=1)  # (N, D_id)
-
-    # Gather neighbor identity encodings
-    neighbor_identity = all_identity_norm[topk_indices]  # (N_sample, k, D_id)
-
-    # Cosine similarity with neighbors
-    identity_similarity = torch.sum(
-        sample_identity_norm.unsqueeze(1) * neighbor_identity,
-        dim=2
-    )  # (N_sample, k)
-
-    # 5. Loss: Encourage high identity similarity where DINO similarity is high
-    # Target: identity_similarity should match dino_similarity
-    # similar semantic -> similar identity
-    residual = identity_similarity[valid_mask] - dino_similarity[valid_mask]
-    if pair_weights is not None:
-        weight_vals = pair_weights[valid_mask]
-        if weight_vals.numel() == 0 or weight_vals.sum() < 1e-8:
-            return torch.tensor(0.0).cuda()
-        loss = (residual ** 2 * weight_vals).sum() / (weight_vals.sum() + 1e-6)
-    else:
-        loss = F.mse_loss(identity_similarity[valid_mask], dino_similarity[valid_mask])
-
-    return lambda_val * loss
-
-
-def graph_connectivity_loss(gaussians_xyz, identity_encoding, dino_features,
-                            predicted_ids, lambda_val=1.0):
-
-    unique_ids = torch.unique(predicted_ids)
-
-    total_loss = 0.0
-    num_valid_clusters = 0
-
-    for obj_id in unique_ids:
-        if obj_id == 0:  # Skip background
-            continue
-
-        # Get all Gaussians with same ID
-        mask = (predicted_ids == obj_id)
-        cluster_size = mask.sum()
-
-        if cluster_size < 2:  # Need at least 2 points for variance
-            continue
-
-        # Sample if cluster is too large
-        if cluster_size > 1000:
-            cluster_indices = torch.where(mask)[0]
-            sampled_indices = cluster_indices[torch.randperm(cluster_size)[:1000]]
-            mask = torch.zeros_like(mask)
-            mask[sampled_indices] = True
-
-        cluster_identity = identity_encoding[mask]
-        cluster_dino = dino_features[mask]
-
-        # 1. Identity encoding consistency within cluster
-        identity_mean = cluster_identity.mean(dim=0, keepdim=True)
-        loss_identity = F.mse_loss(cluster_identity, identity_mean.expand_as(cluster_identity))
-
-        # 2. DINO feature consistency within cluster
-        dino_mean = cluster_dino.mean(dim=0, keepdim=True)
-        loss_dino = F.mse_loss(cluster_dino, dino_mean.expand_as(cluster_dino))
-
-        # 3. Spatial compactness (optional, helps with connected components)
-        cluster_xyz = gaussians_xyz[mask]
-        xyz_center = cluster_xyz.mean(dim=0, keepdim=True)
-        spatial_variance = ((cluster_xyz - xyz_center) ** 2).mean()
-
-        # Combined loss for this cluster
-        cluster_loss = loss_identity + 0.5 * loss_dino + 0.01 * spatial_variance
-        total_loss += cluster_loss
-        num_valid_clusters += 1
-
-    if num_valid_clusters == 0:
-        return torch.tensor(0.0).cuda()
-
-    return lambda_val * (total_loss / num_valid_clusters)
-
 
 def semantic_feature_supervision_loss(
     predicted_features,
@@ -407,3 +224,93 @@ def knn_semantic_regularization_loss(
         loss = residual.mean()
 
     return lambda_val * loss
+
+
+# ----------------------------------------------------------------------------- geometry regularizers
+def plane_normal_consistency_loss(
+    gaussians_xyz: torch.Tensor,
+    predicted_ids: torch.Tensor,
+    k: int = 12,
+    max_samples: int = 2000,
+    lambda_val: float = 1.0
+) -> torch.Tensor:
+    
+    if gaussians_xyz.numel() == 0:
+        return torch.tensor(0.0, device=gaussians_xyz.device)
+
+    device = gaussians_xyz.device
+    N = gaussians_xyz.shape[0]
+    max_samples = min(max_samples, N)
+
+    sample_idx = torch.randperm(N, device=device)[:max_samples]
+    sample_pts = gaussians_xyz[sample_idx]
+    sample_ids = predicted_ids[sample_idx]
+
+    nn_idx = chunked_knn_indices(sample_pts, gaussians_xyz, k + 1)[:, 1:]
+
+    neighbors = gaussians_xyz[nn_idx]
+    centered = neighbors - sample_pts.unsqueeze(1)
+
+    cov = torch.matmul(centered.transpose(1, 2), centered) / k
+    eigvals, eigvecs = torch.linalg.eigh(cov)
+    normals = eigvecs[:, :, 0]
+
+    offsets = torch.abs(torch.sum(centered * normals.unsqueeze(1), dim=2))
+    neighbor_ids = predicted_ids[nn_idx]
+    same_mask = neighbor_ids == sample_ids.unsqueeze(1)
+
+    if same_mask.sum() == 0:
+        return torch.tensor(0.0, device=device)
+
+    loss = offsets[same_mask].mean()
+    return lambda_val * loss
+
+
+def laplacian_smoothness_loss(
+    gaussians_xyz: torch.Tensor,
+    predicted_ids: torch.Tensor,
+    k: int = 12,
+    max_samples: int = 2000,
+    lambda_val: float = 1.0
+) -> torch.Tensor:
+    if gaussians_xyz.numel() == 0:
+        return torch.tensor(0.0, device=gaussians_xyz.device)
+
+    device = gaussians_xyz.device
+    N = gaussians_xyz.shape[0]
+    max_samples = min(max_samples, N)
+
+    sample_idx = torch.randperm(N, device=device)[:max_samples]
+    sample_pts = gaussians_xyz[sample_idx]
+    sample_ids = predicted_ids[sample_idx]
+
+    nn_idx = chunked_knn_indices(sample_pts, gaussians_xyz, k + 1)[:, 1:]
+
+    neighbors = gaussians_xyz[nn_idx]
+    neighbor_ids = predicted_ids[nn_idx]
+    same_mask = neighbor_ids == sample_ids.unsqueeze(1)
+
+    same_counts = same_mask.sum(dim=1, keepdim=True).float()
+    valid_mask = same_counts.squeeze(1) > 0
+    if valid_mask.sum() == 0:
+        return torch.tensor(0.0, device=device)
+
+    same_counts = torch.clamp(same_counts, min=1.0)
+    barycenter = torch.sum(neighbors * same_mask.unsqueeze(2), dim=1) / same_counts
+    deltas = torch.norm(sample_pts - barycenter, dim=1)
+    loss = deltas[valid_mask].mean()
+    return lambda_val * loss
+
+
+def opacity_binarization_loss(
+    opacity: torch.Tensor,
+    lambda_val: float = 1.0
+) -> torch.Tensor:
+    if opacity.numel() == 0:
+        return torch.tensor(0.0, device=opacity.device)
+
+    opacity = torch.clamp(opacity, 1e-4, 1.0 - 1e-4)
+    binary_term = (opacity * (1.0 - opacity)).mean()
+    return lambda_val * binary_term
+
+

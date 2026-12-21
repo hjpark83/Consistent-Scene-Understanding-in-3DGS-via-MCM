@@ -1,5 +1,7 @@
 # Base pipeline + training hyperparameters.
 # Scene configs (figurines.yaml, dog.yaml, ...) are deep-merged on top of this
+# file by both load_pipeline_config.py (bash pipeline) and load_training_config()
+# in train.py, so a scene config only needs to list the keys it overrides.
 
 runtime:
   gpu: 1
@@ -9,11 +11,11 @@ runtime:
   resolution:
   max_init_points: 150000
 
-# Stage toggles. force_train / rebuild_feature_field / force_feature_field are
-# not config keys — pass them as env vars when needed, e.g. FORCE_TRAIN=1 bash ...
+# Stage toggles. Forced rebuilds are env vars, not config keys:
+#   FORCE_FEATURE_FIELD=1 / FORCE_TRAIN=1 bash script/run_full_pipeline.sh ...
+# (MCM outputs are also rebuilt automatically when mcm_config_stamp.txt no longer matches.)
 stages:
   feature_field: true
-  assign_mask_ids: true
 
 # MCM feature-field segmentation (consumed via env vars by run_feature_field_segmentation.py)
 mcm:
@@ -27,6 +29,9 @@ mcm:
   max_merge_iterations: 1000
   containment_ratio_threshold: 0.85
   containment_feature_threshold: 0.55
+  # Fill pixels no SAM mask covers (segmentation/mask_fill.py): gaps join the nearest mask, larger uncovered
+  # regions are split with SAM point prompts and join one adjacent, larger region or stay objects of their own.
+  fill_unassigned: false
 
 # Cross-view mask matching (read by both the pipeline loader and train.py)
 cross_view:
@@ -42,10 +47,17 @@ cross_view:
   use_geometry_matching: true
   prevent_view_conflicts: true
 
-# 3D mask-ID lifting (consumed via env vars by assign_mask_ids_to_point_cloud.py)
+# 3D object IDs: script/assign_consensus_ids.py (3D consensus grouping of all views' masks).
 lifting:
+  consensus_tau: 0.5
   zbuffer_abs_tolerance: 0.02
   zbuffer_rel_tolerance: 0.03
+
+# Novel-view consistency video (script/make_consistency_video.py).
+#   path: orbit for 360-degree captures, arc for hand-held object-centric captures, interp to follow the cameras
+video:
+  path: interp
+  frames: 240
 
 # 3DGS training hyperparameters (read by train.py via load_training_config()).
 # Keys map to argparse attributes in arguments/__init__.py.

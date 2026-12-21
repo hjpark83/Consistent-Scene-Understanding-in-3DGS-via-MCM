@@ -9,6 +9,9 @@
 import os
 import sys
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import torch
 from random import randint
 
@@ -18,8 +21,6 @@ from utils.loss_utils import (
     loss_cls_3d,
     semantic_feature_supervision_loss,
     knn_semantic_regularization_loss,
-)
-from utils.enhanced_losses import (
     plane_normal_consistency_loss,
     laplacian_smoothness_loss,
     opacity_binarization_loss,
@@ -28,9 +29,6 @@ from utils.enhanced_losses import (
 TRAIN_METRICS_FILE = "training_metrics.jsonl"
 
 from gaussian_renderer import render
-# network_gui disabled for parallel training
-# from gaussian_renderer import network_gui
-import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 import uuid
@@ -112,6 +110,7 @@ _GAUSSIAN_KEY_MAP = {
     "enable_mixed_precision": "enable_mixed_precision",
     "checkpoint_interval_auto_save": "checkpoint_interval_auto_save",
     "num_classes": "num_classes",
+    "object_ignore_index": "object_ignore_index",
     "feature_field_variance": "feature_field_variance",
     "feature_field_variance_alpha": "feature_field_variance_alpha",
     "feature_field_min_views": "feature_field_min_views",
@@ -331,19 +330,51 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     gaussians.training_setup(opt)
     num_classes = dataset.num_classes
     classifier = torch.nn.Conv2d(gaussians.num_objects, num_classes, kernel_size=1)
-    cls_criterion = torch.nn.CrossEntropyLoss(reduction='none')
+    object_ignore_index = int(getattr(opt, "object_ignore_index", -100))
+    cls_criterion = torch.nn.CrossEntropyLoss(reduction='none', ignore_index=object_ignore_index)
     cls_optimizer = torch.optim.Adam(classifier.parameters(), lr=5e-4)
     classifier.cuda()
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint)
+        # Our own checkpoint (Gaussian params + numpy scalars): PyTorch >= 2.6 defaults to weights_only=True,
+        # which rejects it and broke every resume.
+        checkpoint_payload = torch.load(checkpoint, weights_only=False)
+        classifier_state = None
+        classifier_optimizer_state = None
+        if isinstance(checkpoint_payload, dict):
+            model_params = checkpoint_payload["gaussians"]
+            first_iter = checkpoint_payload["iteration"]
+            classifier_state = checkpoint_payload.get("classifier")
+            classifier_optimizer_state = checkpoint_payload.get("classifier_optimizer")
+        else:
+            model_params, first_iter = checkpoint_payload
+
         gaussians.restore(model_params, opt)
+        if classifier_state is not None:
+            classifier.load_state_dict(classifier_state)
+        else:
+            point_cloud_root = Path(scene.model_path) / "point_cloud"
+            classifier_candidates = []
+            if point_cloud_root.is_dir():
+                for iteration_dir in point_cloud_root.glob("iteration_*"):
+                    try:
+                        saved_iteration = int(iteration_dir.name.rsplit("_", 1)[1])
+                    except (IndexError, ValueError):
+                        continue
+                    classifier_path = iteration_dir / "classifier.pth"
+                    if saved_iteration <= first_iter and classifier_path.is_file():
+                        classifier_candidates.append((saved_iteration, classifier_path))
+            if classifier_candidates:
+                saved_iteration, classifier_path = max(classifier_candidates)
+                classifier.load_state_dict(torch.load(classifier_path, map_location="cuda"))
+                print(f"Loaded classifier from iteration {saved_iteration}: {classifier_path}")
+        if classifier_optimizer_state is not None:
+            cls_optimizer.load_state_dict(classifier_optimizer_state)
+
+        del checkpoint_payload, model_params
+        torch.cuda.empty_cache()
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-    # Gradient accumulation setup
-    gradient_accumulation_steps = getattr(opt, 'gradient_accumulation_steps', 1)
-    _accumulated_loss = 0.0
-
     viewpoint_stack = None
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -351,7 +382,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     # Gradient accumulation setup
     gradient_accumulation_steps = getattr(opt, 'gradient_accumulation_steps', 1)
-    accumulated_loss = 0.0
 
     # CUDA events for timing
     iter_start = torch.cuda.Event(enable_timing=True)
@@ -380,7 +410,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if viewpoint_cam.objects is not None:
             gt_obj = viewpoint_cam.objects.cuda().long()
             logits = classifier(objects)
-            loss_obj = cls_criterion(logits.unsqueeze(0), gt_obj.unsqueeze(0)).squeeze().mean()
+            per_pixel = cls_criterion(logits.unsqueeze(0), gt_obj.unsqueeze(0)).squeeze()
+            labelled = gt_obj != object_ignore_index
+            # Average over labelled pixels only (identical to .mean() when nothing is ignored).
+            loss_obj = per_pixel[labelled].mean() if labelled.any() else per_pixel.sum() * 0.0
             loss_obj = loss_obj / torch.log(torch.tensor(num_classes))  # normalize to (0,1)
         else:
             loss_obj = torch.tensor(0.0, device="cuda")
@@ -471,13 +504,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             )
             loss = loss + opt.lambda_opacity_prior * loss_opacity_prior
 
+        # Release temporary KNN buffers before the larger backward allocations.
+        if iteration % 100 == 0:
+            torch.cuda.empty_cache()
+
         # Gradient accumulation: scale loss
         scaled_loss = loss / gradient_accumulation_steps
         scaled_loss.backward()
-
-        # Clear CUDA cache periodically to prevent OOM
-        if iteration % 100 == 0:
-            torch.cuda.empty_cache()
 
         iter_end.record()
 
@@ -538,16 +571,35 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             checkpoint_interval = getattr(opt, 'checkpoint_interval_auto_save', 5000)
             if iteration % checkpoint_interval == 0:
                 checkpoint_path = os.path.join(scene.model_path, f"chkpnt_auto_{iteration}.pth")
-                torch.save((gaussians.capture(), iteration), checkpoint_path)
+                torch.save(
+                    {
+                        "gaussians": gaussians.capture(),
+                        "iteration": iteration,
+                        "classifier": classifier.state_dict(),
+                        "classifier_optimizer": cls_optimizer.state_dict(),
+                    },
+                    checkpoint_path,
+                )
                 # Keep only last 2 auto-checkpoints to save disk space
-                checkpoints = sorted([f for f in os.listdir(scene.model_path) if f.startswith("chkpnt_auto_")])
+                checkpoints = sorted(
+                    [f for f in os.listdir(scene.model_path) if f.startswith("chkpnt_auto_")],
+                    key=lambda name: int(Path(name).stem.rsplit("_", 1)[1]),
+                )
                 if len(checkpoints) > 2:
                     for old_ckpt in checkpoints[:-2]:
                         os.remove(os.path.join(scene.model_path, old_ckpt))
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+                torch.save(
+                    {
+                        "gaussians": gaussians.capture(),
+                        "iteration": iteration,
+                        "classifier": classifier.state_dict(),
+                        "classifier_optimizer": cls_optimizer.state_dict(),
+                    },
+                    scene.model_path + "/chkpnt" + str(iteration) + ".pth",
+                )
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -641,8 +693,6 @@ if __name__ == "__main__":
     lp = ModelParams(parser)
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
-    parser.add_argument('--ip', type=str, default="127.0.0.1")
-    parser.add_argument('--port', type=int, default=6009)
     parser.add_argument('--debug_from', type=int, default=-1)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
     parser.add_argument("--test_iterations", nargs="+", type=int, default=[1_000, 5_000, 10_000, 25_000, 30_000])
@@ -676,9 +726,6 @@ if __name__ == "__main__":
     # Initialize system state (RNG)
     safe_state(args.quiet)
 
-    # Start GUI server, configure and run training
-    # network_gui disabled for parallel training
-    # network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
     training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, args.use_wandb)
 

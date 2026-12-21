@@ -23,7 +23,9 @@ class DINOv2FeatureExtractor:
         self.model.eval()
         self.patch_size = 14
 
-        self.feature_dim = 384 if 'vits' in model_name else 768
+        # Read the width from the loaded backbone (vits=384, vitb=768, vitl=1024, vitg=1536);
+        # the fallback model may differ from the requested one.
+        self.feature_dim = int(getattr(self.model, "embed_dim", 384 if "vits" in model_name else 768))
 
         self.transform = transforms.Compose([
             transforms.ToTensor(),
@@ -39,7 +41,7 @@ class DINOv2FeatureExtractor:
                 return model
             except Exception as exc:
                 print(f"Failed to load {candidate}: {exc}")
-        raise RuntimeError(f"Failed to load any DINOv2 model")
+        raise RuntimeError("Failed to load any DINOv2 model")
 
     @torch.no_grad()
     def extract_features(self, image, return_cls_token=False):
@@ -132,16 +134,3 @@ def sample_features_at_points(features_2d, points_2d, image_size):
     return sampled_features
 
 
-def compute_feature_variance(features_list, points_2d_list, image_sizes):
-    N = points_2d_list[0].shape[0]
-    D = features_list[0].shape[-1]
-
-    all_sampled = []
-    for features, points_2d, img_size in zip(features_list, points_2d_list, image_sizes):
-        sampled = sample_features_at_points(features, points_2d, img_size)  # (N, D)
-        all_sampled.append(sampled)
-
-    all_sampled = torch.stack(all_sampled, dim=0)
-    variance = all_sampled.var(dim=0).mean(dim=1)  # (N,)
-
-    return variance

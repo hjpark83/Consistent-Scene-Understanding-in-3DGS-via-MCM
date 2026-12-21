@@ -21,7 +21,7 @@ pip install ./submodules/diff-gaussian-rasterization
 pip install ./submodules/simple-knn
 ```
 
-The optional feature rasterizer is only needed for `render/features.py`. If this repository already contains `submodules/diff-gaussian-rasterization-feature`, skip this step. Otherwise, place your feature-enabled rasterizer fork at:
+The optional feature rasterizer is only needed for `script/eval_3d_ids.py` (rendered 3D ID field). If this repository already contains `submodules/diff-gaussian-rasterization-feature`, skip this step. Otherwise, place your feature-enabled rasterizer fork at:
 
 ```text
 submodules/diff-gaussian-rasterization-feature

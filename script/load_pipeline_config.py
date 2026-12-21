@@ -21,7 +21,6 @@ NESTED_KEY_MAP: Iterable[Tuple[Tuple[str, str], str]] = (
     (("paths", "data"), "DATA_DIR"),
     (("paths", "output"), "OUTPUT_BASE"),
     (("stages", "feature_field"), "RUN_FEATURE_FIELD"),
-    (("stages", "assign_mask_ids"), "RUN_MASK_ID_ASSIGN"),
     (("mcm", "feature_weight"), "MCM_FEATURE_WEIGHT"),
     (("mcm", "depth_weight"), "MCM_DEPTH_WEIGHT"),
     (("mcm", "edge_penalty"), "MCM_EDGE_PENALTY"),
@@ -32,11 +31,12 @@ NESTED_KEY_MAP: Iterable[Tuple[Tuple[str, str], str]] = (
     (("mcm", "max_merge_iterations"), "MCM_MAX_MERGE_ITERATIONS"),
     (("mcm", "containment_ratio_threshold"), "MCM_CONTAINMENT_RATIO"),
     (("mcm", "containment_feature_threshold"), "MCM_CONTAINMENT_FEATURE"),
-    (("cross_view", "threshold"), "MASK_MATCH_THRESHOLD"),
-    (("cross_view", "max_view_gap"), "MASK_MATCH_MAX_VIEW_GAP"),
-    (("cross_view", "topk_per_mask"), "MASK_MATCH_TOPK"),
+    (("mcm", "fill_unassigned"), "MCM_FILL_UNASSIGNED"),
+    (("lifting", "consensus_tau"), "CONSENSUS_TAU"),
     (("lifting", "zbuffer_abs_tolerance"), "ZBUFFER_ABS_TOLERANCE"),
     (("lifting", "zbuffer_rel_tolerance"), "ZBUFFER_REL_TOLERANCE"),
+    (("video", "path"), "VIDEO_PATH"),
+    (("video", "frames"), "VIDEO_FRAMES"),
 )
 
 

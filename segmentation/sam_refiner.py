@@ -33,6 +33,7 @@ class SAMMaskGenerator:
             raise ImportError(
                 "Segment Anything is required for SAMMaskGenerator. "
                 "Install it via `pip install git+https://github.com/facebookresearch/segment-anything.git` "
+                "or ensure the Tracking-Anything-with-DEVA submodule is on PYTHONPATH."
             ) from _SAM_IMPORT_ERROR
         self.requested_device = device
         self.fallback_device = fallback_device

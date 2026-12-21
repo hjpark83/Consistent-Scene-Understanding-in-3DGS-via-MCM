@@ -2,12 +2,14 @@
 
 > **Hyunjoon Park**, and Donghyeon Cho
 
-### [Project Page](https://hjpark83.github.io/consisGS.github.io/) | [arXiv](https://arxiv.org/abs/2607.01708) | [Paper](https://link.springer.com/chapter/10.1007/978-3-032-31441-3_41#citeas) | [HuggingFace Demo](https://huggingface.co/spaces/HJo0on0803/ConsisGS-Demo)
+### [Project Page](https://hjpark83.github.io/consisGS.github.io/) | [arXiv](https://arxiv.org/abs/2607.01708) | [Paper](https://link.springer.com/chapter/10.1007/978-3-032-31441-3_41#citeas) | [HuggingFace Demo](https://huggingface.co/spaces/HJo0on0803/ConsisGS_MCM)
 
 Official repository for our ICPR 2026 paper on Consistent Scene Understanding in reconstructed 3D space using Gaussian Splatting and 2D Segmentation Model.
 
 ### :triangular_flag_on_post: Updates
 * ``2026/12/28``  Our work was presented as a poster at the RCV workshop.
+* ``2026/12/21``  Code update: filling of pixels no SAM mask covers before MCM (`mcm.fill_unassigned`, `script/refill_masks.py`), constant-speed camera paths for videos (`--deg_per_frame`), lower RAM when saving large Gaussian models.
+* ``2026/12/19``  Code update: cross-view consistent 3D object IDs (3D consensus), part → object levels, per-view object masks and novel-view consistency videos. Benchmark results (LERF, Mip-NeRF 360, Tanks & Temples) on the project page.
 * ``2026/08/19``  Our work was presented as a poster at ICPR, Lyon, France.
 * ``2026/04/01``  🎉Paper accepted to ICPR 2026 (International Conference on Pattern Recognition)🎉
 * ``2026/05/14``  We released the [Environment Setting Notes](./docs/env_setting.md).
@@ -23,140 +25,102 @@ You can refer to the [env_setting.md](./docs/env_setting.md) file to build envir
 
 ## 🚀 Process
 
-```python
-  SCENE=dataset_name
-  DATA_DIR=data/${SCENE}
-  OUTPUT_DIR=output/${SCENE}
-  MODEL_DIR=${OUTPUT_DIR}/depth_aware
-  FEATURE_FIELD_DIR=${OUTPUT_DIR}/feature_field
-  RENDER_ROOT=${OUTPUT_DIR}/render
-  DEPTH_CACHE_DIR=cache/depth_maps/${SCENE}
-  DINO_CACHE_DIR=cache/dino_features/${SCENE}
-  ITER=30000
-  GPU=1
-  SAM_CHECKPOINT=sam_vit_h_4b8939.pth
-  CONFIG=config/pipeline/base.yaml
+```bash
+SCENE=figurines
+DATA_DIR=data/lerf/${SCENE}          # COLMAP scene: images/ + sparse/0
+OUTPUT_DIR=output/lerf/${SCENE}
+CONFIG=config/pipeline/base.yaml     # or a scene config, e.g. config/gaussian_dataset/lerf/figurines.json
+GPU=0
 ```
 
-### Full-pipeline
+### Full pipeline
 
 ```bash
-GPU_ID=${GPU} bash script/run_full_pipeline.sh \
-    --config ${CONFIG} \
-    ${SCENE} ${DATA_DIR} ${OUTPUT_DIR}
+GPU_ID=${GPU} bash script/run_full_pipeline.sh --config ${CONFIG} ${SCENE} ${DATA_DIR} ${OUTPUT_DIR}
 ```
+
+| Step | Script | Output (in `${OUTPUT_DIR}`) |
+|---|---|---|
+| 1. Depth maps | `script/precompute_depth_maps.py` | `cache/depth_maps/${SCENE}` |
+| 2. MCM mask refinement (SAM + DINOv2 + depth + edges) | `script/run_feature_field_segmentation.py` | `feature_field/<view>.npz` |
+| 3. 3DGS + feature field | `train.py` | `depth_aware/point_cloud/iteration_30000` |
+| 4. Cross-view consistent 3D IDs (3D consensus of all views' masks) | `script/assign_consensus_ids.py` | `depth_aware/consensus/mask_ids.npy` |
+| 5. Object level (multi-granularity SAM masks, parts → objects) | `script/sam_hierarchy.py`, `script/object_level_ids.py` | `depth_aware/consensus/{part,object}_ids.npy` |
+| 6. Per-view object masks, viewer models, video | `script/write_object_masks.py`, `script/export_object_viewer_model.py`, `script/make_consistency_video.py` | `object_masks/`, `object_viewer/`, `consistency.mp4` |
+
+Finished stages are reused when the pipeline is run again; set `FORCE_FEATURE_FIELD=1` or `FORCE_TRAIN=1` to rebuild them.
 
 <details>
-<summary>Commands</summary>
+<summary>Individual commands</summary>
 <div markdown="1">
 
-#### 1. Precompute Depth Maps
-
 ```bash
-CUDA_VISIBLE_DEVICES=${GPU} python script/precompute_depth_maps.py \
-    --image-dir ${DATA_DIR}/images \
-    --output-dir ${DEPTH_CACHE_DIR} \
-    --device cuda
+MODEL_DIR=${OUTPUT_DIR}/depth_aware
+FF_DIR=${OUTPUT_DIR}/feature_field
+IDS=${MODEL_DIR}/consensus
+export CUDA_VISIBLE_DEVICES=${GPU}
+
+# 1-2. Depth maps and MCM-refined masks
+python script/precompute_depth_maps.py --image-dir ${DATA_DIR}/images --output-dir cache/depth_maps/${SCENE}
+python script/run_feature_field_segmentation.py --image-dir ${DATA_DIR}/images --output-dir ${FF_DIR} \
+    --sam-checkpoint sam_vit_h_4b8939.pth --dino-cache-dir cache/dino_features/${SCENE} --depth-cache-dir cache/depth_maps/${SCENE}
+
+# 3. 3DGS with the feature field
+python train.py -s ${DATA_DIR} -m ${MODEL_DIR} --iterations 30000 --feature_field_dir ${FF_DIR} --config_file ${CONFIG}
+
+# 4. 3D consensus IDs (writes mask_id into the PLY)
+python script/assign_consensus_ids.py -s ${DATA_DIR} -m ${MODEL_DIR} --feature_field_dir ${FF_DIR} --overwrite_point_cloud
+
+# 5. Part / object levels
+python script/sam_hierarchy.py -s ${DATA_DIR} --views_from ${IDS}/view_labels.json --out_dir ${OUTPUT_DIR}/sam_hierarchy \
+    --checkpoint sam_vit_h_4b8939.pth --device cuda
+python script/object_level_ids.py -s ${DATA_DIR} -m ${MODEL_DIR} --hierarchy_dir ${OUTPUT_DIR}/sam_hierarchy
+
+# 6. Per-view object masks (+ capture-order video), viewer models, novel-view consistency video
+python script/write_object_masks.py -s ${DATA_DIR} -m ${MODEL_DIR} --feature_field_dir ${FF_DIR} \
+    --mask_ids_npy ${IDS}/part_ids.npy --coarse_ids_npy ${IDS}/object_ids.npy --labels_npy ${IDS}/view_labels.npy \
+    --fuse --complete --out_dir ${OUTPUT_DIR}/object_masks --video ${OUTPUT_DIR}/object_masks/views.mp4
+python script/export_object_viewer_model.py -s ${DATA_DIR} -m ${MODEL_DIR} --feature_field_dir ${FF_DIR} \
+    --mask_ids_npy ${IDS}/object_ids.npy --labels_npy ${IDS}/view_labels.npy --output_root ${OUTPUT_DIR}/object_viewer
+python script/make_consistency_video.py -s ${DATA_DIR} -m ${MODEL_DIR} --feature_field_dir ${FF_DIR} \
+    --ids ${IDS}/object_ids.npy --labels ${IDS}/view_labels.npy --path arc --out ${OUTPUT_DIR}/consistency.mp4
 ```
 
-#### 2. MCM Feature-Field Segmentation
-
-```bash
-CUDA_VISIBLE_DEVICES=${GPU} python script/run_feature_field_segmentation.py \
-    --image-dir ${DATA_DIR}/images \
-    --output-dir ${FEATURE_FIELD_DIR} \
-    --sam-checkpoint ${SAM_CHECKPOINT} \
-    --dino-cache-dir ${DINO_CACHE_DIR} \
-    --depth-cache-dir ${DEPTH_CACHE_DIR}
-```
-
-#### 3. Train 3DGS With Feature Field
-
-```bash
-CUDA_VISIBLE_DEVICES=${GPU} python train.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    --iterations ${ITER} \
-    --feature_field_dir ${FEATURE_FIELD_DIR} \
-    --config_file ${CONFIG}
-```
-
-#### 4. Assign Global Mask IDs To Gaussians
-
-```
-CUDA_VISIBLE_DEVICES=${GPU} python script/assign_mask_ids_to_point_cloud.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    --iteration ${ITER} \
-    --feature_field_dir ${FEATURE_FIELD_DIR} \
-    --feature_field_matching_threshold 0.7 \
-    --matching_max_view_gap 10 \
-    --matching_topk_per_mask 3 \
-    --zbuffer_abs_tolerance 0.02 \
-    --zbuffer_rel_tolerance 0.03 \
-    --overwrite_point_cloud \
-    --no_smooth_features_by_mask
-```
-
-> Optional multi-view refinement:
-
-```bash
---use_multiview_refinement
-```
-
-#### 5. Render Mask Refinement Visualization
-
-```bash
-CUDA_VISIBLE_DEVICES=${GPU} python render/mask_refinement.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    --iteration ${ITER} \
-    --render_root ${RENDER_ROOT} \
-    --skip_test
-```
-
-#### 6. Render Global Mask IDs
-
-```bash
-CUDA_VISIBLE_DEVICES=${GPU} python render/object_editing.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    --iteration ${ITER} \
-    --feature_field_dir ${FEATURE_FIELD_DIR} \
-    --feature_field_matching_threshold 0.7 \
-    --feature_field_matching_max_view_gap 10 \
-    --feature_field_matching_topk_per_mask 3 \
-    --render_root ${RENDER_ROOT} \
-    --global_id_source mapping \
-    --mode visualize
-```
-
-#### 7. Render PCA Feature Field
-
-```bash
-CUDA_VISIBLE_DEVICES=${GPU} python render/features.py \
-    -s ${DATA_DIR} \
-    -m ${MODEL_DIR} \
-    --iteration ${ITER} \
-    --projection pca \
-    --render_root ${RENDER_ROOT} \
-    --mask_guidance_source global \
-    --object_palette_guidance \
-    --skip_test
-```
-
-#### 8. Export Feature Viewer Model
-
-```bash
-python script/export_feature_viewer_model.py \
-    -m ${MODEL_DIR} \
-    --iteration ${ITER} \
-    --output_model ${RENDER_ROOT}/feature_viewer_model \
-    --prototype_blend 0.45
-```
+`--path`: `orbit` for 360° captures (Mip-NeRF 360, Tanks & Temples), `arc` for hand-held object-centric captures (LERF), `interp` to follow the training cameras. `--deg_per_frame 0.6` moves the camera at a constant 0.6° per frame (a full orbit in 20 s at 30 fps) and sets the frame count from the path length.
 
 </div>
 </details>
+
+### Filling pixels no SAM mask covers
+
+MCM only merges SAM's masks, so pixels outside every mask stay unassigned (walls, floors, objects SAM's automatic
+generator dropped). With `mcm.fill_unassigned: true` (or `MCM_FILL_UNASSIGNED=1`) small gaps join the nearest mask,
+larger uncovered regions are split with SAM point prompts, and each piece joins one adjacent, larger region if
+S(i, j) > τ or stays an object of its own. Existing results can be refilled without re-running SAM:
+
+```bash
+MCM_FILL_UNASSIGNED=1 python script/refill_masks.py --feature_field_dir ${FF_DIR} --image_dir ${DATA_DIR}/images \
+    --dino_cache_dir cache/dino_features/${SCENE} --out_dir ${OUTPUT_DIR}/feature_field_fill
+```
+
+### Editing and evaluation
+
+```bash
+# Remove (or --mode isolate) objects by 3D ID and render every view
+python script/edit_objects.py -s ${DATA_DIR} -m ${MODEL_DIR} --ids ${IDS}/object_ids.npy --mode remove --objects 12 40
+
+# 2D MCM masks vs. GT masks (mIoU, boundary IoU)
+python script/eval_2d_masks.py --feature-field-dir ${FF_DIR} --gt-mask-dir ${DATA_DIR}/test_mask
+
+# Rendered 3D ID field vs. GT masks (LERF-Mask style <gt_mask_dir>/<k>/<object>.png)
+python script/eval_3d_ids.py -s ${DATA_DIR} -m ${MODEL_DIR} --iteration 30000 --gt_mask_dir ${DATA_DIR}/test_mask
+```
+
+### Tests
+
+```bash
+for t in tests/test_*.py; do python $t; done   # CPU only
+```
 
 ## 📚 Citation
 

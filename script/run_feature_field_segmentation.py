@@ -40,6 +40,9 @@ ENV_OVERRIDES: tuple[tuple[str, str, Callable[[str], object]], ...] = (
     ("MCM_ENABLE_CONTAINMENT_MERGE", "enable_containment_merge", to_bool),
     ("MCM_CONTAINMENT_RATIO", "containment_ratio_threshold", float),
     ("MCM_CONTAINMENT_FEATURE", "containment_feature_threshold", float),
+    ("MCM_FILL_UNASSIGNED", "fill_unassigned", to_bool),
+    ("MCM_FILL_MIN_REGION_FRACTION", "fill_min_region_fraction", float),
+    ("MCM_FILL_SAM_PROMPTS", "fill_sam_prompts", to_bool),
     ("MCM_USE_DEPTH", "use_depth", to_bool),
     ("MCM_DEPTH_METHOD", "depth_method", str),
     ("MCM_DEPTH_WEIGHT", "depth_weight", float),
@@ -160,7 +163,7 @@ def save_result(output_path: Path, image_name: str, result: dict) -> None:
 
 def main() -> None:
     args = parse_args()
-    from segmentation import MaskFeatureConfig, MaskFeaturePipeline, save_feature_field_visualizations
+    from segmentation import FeatureFieldConfig, FeatureFieldPipeline, save_feature_field_visualizations
 
     image_dir: Path = args.image_dir
     output_dir: Path = args.output_dir
@@ -177,8 +180,8 @@ def main() -> None:
     if not images:
         raise FileNotFoundError(f"No images found in {image_dir} with extensions {args.extensions}")
 
-    config = build_feature_field_config(args, cache_dir, MaskFeatureConfig)
-    pipeline = MaskFeaturePipeline(config)
+    config = build_feature_field_config(args, cache_dir, FeatureFieldConfig)
+    pipeline = FeatureFieldPipeline(config)
 
     for image_path in tqdm(images, desc="Feature-field segmentation"):
         output_path = output_dir / f"{image_path.stem}.npz"

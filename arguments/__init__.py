@@ -128,6 +128,10 @@ class OptimizationParams(ParamGroup):
         self.gradient_accumulation_steps = 1
         self.enable_mixed_precision = False
         self.checkpoint_interval_auto_save = 5000
+        # Object-mask label excluded from the identity loss (e.g. 65535 for
+        # pixels outside every mask in script/write_object_masks.py outputs).
+        # -100 (CrossEntropyLoss default) keeps the original behaviour.
+        self.object_ignore_index = -100
 
         super().__init__(parser, "Optimization Parameters")
 

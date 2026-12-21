@@ -3,98 +3,109 @@ from typing import Dict
 import torch
 import torch.nn.functional as F
 import numpy as np
-from utils.graphics_utils import getProjectionMatrix, getWorld2View2
-from segmentation.mask_feature_dataset import MaskFeatureViewData
+from utils.graphics_utils import getProjectionMatrix
+from segmentation.feature_field_dataset import FeatureFieldViewData
 from collections import defaultdict
 
 
+def _as_tensor(value, device, dtype=torch.float32):
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device, dtype=dtype)
+    return torch.as_tensor(np.asarray(value), device=device, dtype=dtype)
+
+
+def camera_world_to_view(camera, device):
+    """
+    Row-vector world->view matrix (4, 4) such that p_cam_h = p_world_h @ W.
+
+    3DGS stores ``camera.R`` *transposed* (R = qvec2rotmat(q).T, i.e. the
+    camera-to-world rotation) and builds ``world_view_transform`` from it.
+    We reuse that exact matrix when available so lifting is guaranteed to
+    agree with the rasterizer (including any trans/scale applied by the scene).
+    """
+    world_view = getattr(camera, "world_view_transform", None)
+    if isinstance(world_view, torch.Tensor):
+        return world_view.to(device=device, dtype=torch.float32)
+    R = _as_tensor(camera.R, device)  # camera-to-world rotation (3DGS convention)
+    T = _as_tensor(camera.T, device)
+    W = torch.eye(4, device=device, dtype=torch.float32)
+    W[:3, :3] = R  # p_cam = R^T p + T  ->  row form: p @ R + T
+    W[3, :3] = T
+    return W
+
+
+def camera_full_projection(camera, device):
+    """Row-vector world->clip matrix (4, 4), identical to the rasterizer's."""
+    full_proj = getattr(camera, "full_proj_transform", None)
+    if isinstance(full_proj, torch.Tensor):
+        return full_proj.to(device=device, dtype=torch.float32)
+    znear = float(getattr(camera, "znear", 0.01))
+    zfar = float(getattr(camera, "zfar", 100.0))
+    proj = getProjectionMatrix(znear=znear, zfar=zfar, fovX=camera.FoVx, fovY=camera.FoVy).to(device)
+    return camera_world_to_view(camera, device) @ proj.T
+
+
+def camera_forward_world(camera, device):
+    """Unit optical axis (+Z of the camera) expressed in world coordinates."""
+    # Third column of the row-form world->view rotation = camera z-axis in world.
+    forward = camera_world_to_view(camera, device)[:3, 2]
+    return F.normalize(forward, dim=0)
+
+
 def project_points_to_camera(points_3d, camera):
-    # World to camera transformation
-    R = camera.R  # (3, 3)
-    T = camera.T  # (3,)
+    """
+    Project world points with the same convention as the Gaussian rasterizer.
 
-    # Ensure R and T are torch tensors on GPU
-    if not isinstance(R, torch.Tensor):
-        R = torch.from_numpy(R).float().cuda()
-    else:
-        R = R.cuda()
+    Returns NDC coordinates (N, 2) in [-1, 1] for visible points (x right,
+    y down as in 3DGS), camera-space depth (N,) and a visibility mask (N,).
+    """
+    device = points_3d.device
+    points_3d = points_3d.float()
+    ones = torch.ones(points_3d.shape[0], 1, device=device, dtype=points_3d.dtype)
+    points_h = torch.cat([points_3d, ones], dim=1)  # (N, 4)
 
-    if not isinstance(T, torch.Tensor):
-        T = torch.from_numpy(T).float().cuda()
-    else:
-        T = T.cuda()
+    depths = (points_h @ camera_world_to_view(camera, device))[:, 2]
+    points_clip = points_h @ camera_full_projection(camera, device)
+    points_2d = points_clip[:, :2] / (points_clip[:, 3:4] + 1e-7)
 
-    # Transform to camera space
-    # points_cam = R @ points_3d.T + T.reshape(3, 1)
-    points_cam = torch.matmul(points_3d, R.T) + T  # (N, 3)
-
-    # Extract depth (z-coordinate in camera space)
-    depths = points_cam[:, 2]  # (N,)
-
-    # Projection matrix
-    proj_matrix = getProjectionMatrix(
-        znear=0.01,
-        zfar=100.0,
-        fovX=camera.FoVx,
-        fovY=camera.FoVy
-    ).cuda()  # (4, 4)
-
-    # Homogeneous coordinates
-    points_cam_h = torch.cat([points_cam, torch.ones(points_cam.shape[0], 1).cuda()], dim=1)  # (N, 4)
-
-    # Project to clip space
-    points_clip = torch.matmul(points_cam_h, proj_matrix.T)  # (N, 4)
-
-    # Perspective divide
-    points_ndc = points_clip[:, :2] / points_clip[:, 3:4]  # (N, 2)
-    points_2d = points_ndc
-
-    # Visible points must be in front of the camera and inside the image.
-    in_bounds = (
-        (points_2d[:, 0] >= -1.0)
-        & (points_2d[:, 0] <= 1.0)
-        & (points_2d[:, 1] >= -1.0)
-        & (points_2d[:, 1] <= 1.0)
-    )
+    in_bounds = (points_2d.abs() <= 1.0).all(dim=1)
     valid_mask = (depths > 0.01) & in_bounds
 
     return points_2d, depths, valid_mask
 
 
+def ndc_to_pixel_indices(points_2d, width, height):
+    """
+    Convert NDC to integer pixel indices with the rasterizer's ndc2Pix
+    convention: pix = ((ndc + 1) * S - 1) / 2. Out-of-range values are clamped;
+    callers must combine with the visibility mask from project_points_to_camera.
+    """
+    xs = ((points_2d[:, 0] + 1.0) * width - 1.0) * 0.5
+    ys = ((points_2d[:, 1] + 1.0) * height - 1.0) * 0.5
+    xi = torch.clamp(xs.round().long(), 0, width - 1)
+    yi = torch.clamp(ys.round().long(), 0, height - 1)
+    return xi, yi
+
+
 def compute_visibility_weights(points_3d, camera, depths, valid_mask):
     
     N = points_3d.shape[0]
-    weights = torch.zeros(N).cuda()
-
-    # 1. Visibility
-    weights[~valid_mask] = 0.0
+    device = points_3d.device
+    weights = torch.zeros(N, device=device)
 
     if valid_mask.sum() == 0:
         return weights
 
-    # 2. Depth-based weight
-    # Inverse depth with normalization
+    # Depth-based weight: inverse depth normalized to [0, 1].
     valid_depths = depths[valid_mask]
     depth_weights = 1.0 / (valid_depths + 1e-6)
-    depth_weights = depth_weights / (depth_weights.max() + 1e-6)  # Normalize to [0, 1]
+    depth_weights = depth_weights / (depth_weights.max() + 1e-6)
 
-    # 3. Viewing angle weight
-    # Camera direction in world space
-    camera_center = camera.camera_center  # (3,) world position of camera
-
-    if not isinstance(camera_center, torch.Tensor):
-        camera_center = torch.from_numpy(camera_center).float().cuda()
-    else:
-        camera_center = camera_center.cuda()
-
-    view_directions = points_3d[valid_mask] - camera_center  # (N_valid, 3)
-    view_directions = F.normalize(view_directions, p=2, dim=1)
-
-    # Camera's forward direction (looking down -Z in camera space)
-    R = camera.R
-    if not isinstance(R, torch.Tensor):
-        R = torch.from_numpy(R).float().cuda()
-    camera_forward = -R[2, :]  # (3,) third row of R matrix
+    # Viewing-angle weight: points near the optical axis get higher weight.
+    camera_center = _as_tensor(camera.camera_center, device)
+    view_directions = F.normalize(points_3d[valid_mask].float() - camera_center, p=2, dim=1)
+    # 3DGS/COLMAP cameras look down +Z.
+    camera_forward = camera_forward_world(camera, device)
 
     # Cosine similarity: 1 = forward, 0 = side, -1 = back
     cos_angles = torch.sum(view_directions * camera_forward, dim=1)  # (N_valid,)
@@ -147,10 +158,7 @@ def _sample_mask_region_features(
             torch.full((points_2d.shape[0],), -1, dtype=torch.long, device=points_2d.device),
         )
 
-    xs = ((points_2d[:, 0].clamp(-1.0, 1.0) + 1.0) * 0.5) * (width - 1)
-    ys = ((points_2d[:, 1].clamp(-1.0, 1.0) + 1.0) * 0.5) * (height - 1)
-    xi = torch.clamp(xs.round().long(), 0, width - 1)
-    yi = torch.clamp(ys.round().long(), 0, height - 1)
+    xi, yi = ndc_to_pixel_indices(points_2d, width, height)
 
     region_indices = mask_indices[yi, xi]
     has_region = region_indices >= 0
@@ -169,10 +177,7 @@ def _sample_mask_region_ids(
     width: int,
     height: int,
 ):
-    xs = ((points_2d[:, 0].clamp(-1.0, 1.0) + 1.0) * 0.5) * (width - 1)
-    ys = ((points_2d[:, 1].clamp(-1.0, 1.0) + 1.0) * 0.5) * (height - 1)
-    xi = torch.clamp(xs.round().long(), 0, width - 1)
-    yi = torch.clamp(ys.round().long(), 0, height - 1)
+    xi, yi = ndc_to_pixel_indices(points_2d, width, height)
     region_indices = mask_indices[yi, xi]
     return region_indices, region_indices >= 0
 
@@ -193,18 +198,119 @@ def compute_area_vote_weights(mask_areas, local_mask_ids, area_alpha=0.5, max_we
     return torch.clamp(weights, min=1.0 / max_weight, max=max_weight)
 
 
-def _clear_view_device_cache(view_data: MaskFeatureViewData, device) -> None:
+class SparseVoteAccumulator:
+    """
+    Accumulates (point, id) -> (summed weight, raw count) votes as tensors.
+
+    Votes are stored as flat int64 keys ``point * num_ids + id`` and coalesced
+    with torch.unique once enough entries are pending, so memory stays bounded
+    by the number of distinct (point, id) pairs.
+    """
+
+    def __init__(self, num_ids: int, device, coalesce_threshold: int = 8_000_000):
+        self.num_ids = int(max(1, num_ids))
+        self.device = device
+        self.coalesce_threshold = int(coalesce_threshold)
+        self._keys = []
+        self._scores = []
+        self._counts = []
+        self._pending = 0
+
+    def add(self, point_indices: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> None:
+        if point_indices.numel() == 0:
+            return
+        keys = point_indices.to(self.device).long() * self.num_ids + ids.to(self.device).long()
+        self._keys.append(keys)
+        self._scores.append(weights.to(self.device).float())
+        self._counts.append(torch.ones_like(keys))
+        self._pending += int(keys.numel())
+        if self._pending >= self.coalesce_threshold:
+            self._coalesce()
+
+    def _coalesce(self) -> None:
+        if len(self._keys) <= 1 and self._pending == 0:
+            return
+        keys = torch.cat(self._keys)
+        scores = torch.cat(self._scores)
+        counts = torch.cat(self._counts)
+        unique_keys, inverse = torch.unique(keys, sorted=True, return_inverse=True)
+        summed_scores = torch.zeros(unique_keys.shape[0], device=self.device).index_add_(0, inverse, scores)
+        summed_counts = torch.zeros(unique_keys.shape[0], dtype=torch.long, device=self.device).index_add_(0, inverse, counts)
+        self._keys = [unique_keys]
+        self._scores = [summed_scores]
+        self._counts = [summed_counts]
+        self._pending = 0
+
+    def result(self):
+        """Return (point_indices, ids, summed_scores, raw_counts) sorted by key."""
+        if not self._keys:
+            empty_long = torch.zeros(0, dtype=torch.long, device=self.device)
+            return empty_long, empty_long, torch.zeros(0, device=self.device), empty_long
+        if self._pending > 0 or len(self._keys) > 1:
+            self._coalesce()
+        keys = self._keys[0]
+        return keys // self.num_ids, keys % self.num_ids, self._scores[0], self._counts[0]
+
+
+def resolve_mask_id_votes(
+    accumulator: SparseVoteAccumulator,
+    num_points: int,
+    min_count: int = 1,
+    min_score_ratio: float = 0.0,
+    min_margin: float = 0.0,
+):
+    """
+    Per-point arg-max over accumulated ID votes with confidence filtering.
+
+    A point receives the ID with the highest summed vote weight if its raw vote
+    count >= min_count, best/total >= min_score_ratio and
+    (best - second)/total >= min_margin. Ties are broken toward the smaller ID.
+    Returns (mask_ids (num_points,) long with -1 = unassigned, num_rejected).
+    """
+    point_indices, ids, scores, counts = accumulator.result()
+    device = point_indices.device
+    mask_ids = torch.full((num_points,), -1, dtype=torch.long, device=device)
+    if point_indices.numel() == 0:
+        return mask_ids, 0
+
+    totals = torch.zeros(num_points, device=device).index_add_(0, point_indices, scores)
+
+    # Group by point, highest score first inside each group (stable -> smaller id wins ties).
+    order = torch.argsort(scores, descending=True, stable=True)
+    order = order[torch.argsort(point_indices[order], stable=True)]
+    points_sorted = point_indices[order]
+    ids_sorted = ids[order]
+    scores_sorted = scores[order]
+    counts_sorted = counts[order]
+
+    group_start = torch.ones_like(points_sorted, dtype=torch.bool)
+    group_start[1:] = points_sorted[1:] != points_sorted[:-1]
+    best_pos = torch.where(group_start)[0]
+    best_points = points_sorted[best_pos]
+    best_scores = scores_sorted[best_pos]
+
+    next_pos = torch.clamp(best_pos + 1, max=points_sorted.shape[0] - 1)
+    has_second = (best_pos + 1 < points_sorted.shape[0]) & (points_sorted[next_pos] == best_points)
+    second_scores = torch.where(has_second, scores_sorted[next_pos], torch.zeros_like(best_scores))
+
+    point_totals = torch.clamp(totals[best_points], min=1e-6)
+    accept = (
+        (counts_sorted[best_pos] >= int(min_count))
+        & (best_scores / point_totals >= float(min_score_ratio))
+        & ((best_scores - second_scores) / point_totals >= float(min_margin))
+    )
+    mask_ids[best_points[accept]] = ids_sorted[best_pos[accept]]
+    return mask_ids, int((~accept).sum().item())
+
+
+def _clear_view_device_cache(view_data: FeatureFieldViewData, device) -> None:
     cache = getattr(view_data, "_device_cache", None)
     if isinstance(cache, dict):
         cache.pop(str(device), None)
 
 
 def _pixel_indices_from_ndc(points_2d: torch.Tensor, width: int, height: int):
-    xs = ((points_2d[:, 0].clamp(-1.0, 1.0) + 1.0) * 0.5) * (width - 1)
-    ys = ((points_2d[:, 1].clamp(-1.0, 1.0) + 1.0) * 0.5) * (height - 1)
-    xi = torch.clamp(xs.round().long(), 0, width - 1)
-    yi = torch.clamp(ys.round().long(), 0, height - 1)
-    return xi, yi
+    return ndc_to_pixel_indices(points_2d, width, height)
 
 
 def build_projection_depth_buffer(
@@ -271,9 +377,6 @@ def lift_dino_features_to_gaussians(
         sampled_view_indices = list(range(0, num_views_total, step))[:max_views]
         cameras = [cameras[i] for i in sampled_view_indices]
         dino_features_2d = {i: dino_features_2d[sampled_view_indices[i]] for i in range(len(sampled_view_indices))}
-        num_views = len(cameras)
-    else:
-        num_views = num_views_total
 
     accumulated_features = torch.zeros(N, feature_dim).cuda() 
     accumulated_weights = torch.zeros(N, 1).cuda()  
@@ -366,9 +469,6 @@ def lift_dino_features_to_gaussians(
         gaussian_features = reduced_features.cuda()
         feature_dim = reduce_dim
 
-        # Variance explained
-        variance_explained = eigenvalues[idx[:reduce_dim]].sum() / eigenvalues.sum()
-
         del features_cpu, mean_features, centered_features, cov_matrix
         del eigenvalues, eigenvectors, pca_components, reduced_features
 
@@ -405,69 +505,52 @@ def lift_dino_features_to_gaussians(
     return gaussian_features, reliability_weights, stats
 
 
-def compute_mask_geometric_centers(
-    gaussians_xyz,
-    cameras,
-    feature_field_views,
-    view_entries,
-    local_to_global_map
-):
-    device = gaussians_xyz.device
-    N = gaussians_xyz.shape[0]
+def _build_signature_matrix(all_mask_descriptors, mask_geometry_signatures):
+    """
+    Binary CSR matrix (num_masks, num_signature_points) of geometry signatures
+    and per-mask signature sizes (0 = no signature).
+    """
+    from scipy import sparse
 
-    global_mask_centers = {}  # global_mask_id -> 3D center position
+    n_masks = len(all_mask_descriptors)
+    rows, cols = [], []
+    if mask_geometry_signatures:
+        for idx, desc in enumerate(all_mask_descriptors):
+            signature = mask_geometry_signatures.get((desc["view_idx"], desc["local_mask_id"]))
+            if signature:
+                rows.extend([idx] * len(signature))
+                cols.extend(signature)
+    if not rows:
+        return None, np.zeros(n_masks, dtype=np.int64)
 
-    # For each global mask, collect all 3D points that project to it
-    mask_to_points = defaultdict(list)
+    unique_cols, col_index = np.unique(np.asarray(cols, dtype=np.int64), return_inverse=True)
+    matrix = sparse.csr_matrix(
+        (np.ones(len(rows), dtype=np.float32), (np.asarray(rows, dtype=np.int64), col_index)),
+        shape=(n_masks, unique_cols.shape[0]),
+    )
+    matrix.sum_duplicates()
+    matrix.data[:] = 1.0
+    sizes = np.asarray(matrix.sum(axis=1)).ravel().astype(np.int64)
+    return matrix, sizes
 
-    for local_idx, (cam_idx, camera, view_data) in enumerate(view_entries):
-        tensors_on_device = view_data.to_device(device)
-        mask_indices = tensors_on_device["mask_indices"].long()
 
-        if view_data.feature_dim == 0:
-            continue
-
-        # Process in batches
-        batch_size = 30000
-        num_batches = (N + batch_size - 1) // batch_size
-
-        for batch_idx in range(num_batches):
-            start_idx = batch_idx * batch_size
-            end_idx = min((batch_idx + 1) * batch_size, N)
-            batch_xyz = gaussians_xyz[start_idx:end_idx]
-
-            points_2d_batch, depths_batch, valid_mask_batch = project_points_to_camera(batch_xyz, camera)
-
-            # Sample which mask each point belongs to
-            xs = ((points_2d_batch[:, 0].clamp(-1.0, 1.0) + 1.0) * 0.5) * (view_data.width - 1)
-            ys = ((points_2d_batch[:, 1].clamp(-1.0, 1.0) + 1.0) * 0.5) * (view_data.height - 1)
-            xi = torch.clamp(xs.round().long(), 0, view_data.width - 1)
-            yi = torch.clamp(ys.round().long(), 0, view_data.height - 1)
-
-            region_indices = mask_indices[yi, xi]
-            has_region = (region_indices >= 0) & valid_mask_batch
-
-            valid_batch_indices = torch.where(has_region)[0]
-            for local_idx_in_batch in valid_batch_indices:
-                gaussian_idx = (start_idx + local_idx_in_batch).item()
-                local_mask_id = region_indices[local_idx_in_batch].item()
-
-                key = (local_idx, local_mask_id)
-                global_mask_id = local_to_global_map.get(key, -1)
-
-                if global_mask_id >= 0:
-                    mask_to_points[global_mask_id].append(gaussians_xyz[gaussian_idx].cpu())
-
-            del points_2d_batch, depths_batch, valid_mask_batch
-            torch.cuda.empty_cache()
-
-    # Compute centers as mean of all points
-    for global_mask_id, points in mask_to_points.items():
-        if len(points) > 0:
-            points_tensor = torch.stack(points)
-            global_mask_centers[global_mask_id] = points_tensor.mean(dim=0)
-
-    return global_mask_centers
+def _pairwise_geometry_overlap(signature_matrix, signature_sizes, idx_a, idx_b, chunk_size=200000):
+    """|S_a ∩ S_b| / min(|S_a|, |S_b|) for paired index arrays (0 if either is empty)."""
+    overlap = np.zeros(len(idx_a), dtype=np.float64)
+    if signature_matrix is None or len(idx_a) == 0:
+        return overlap
+    valid = (signature_sizes[idx_a] > 0) & (signature_sizes[idx_b] > 0)
+    if not valid.any():
+        return overlap
+    a = np.asarray(idx_a)[valid]
+    b = np.asarray(idx_b)[valid]
+    intersection = np.empty(a.shape[0], dtype=np.float64)
+    for start in range(0, a.shape[0], chunk_size):
+        stop = start + chunk_size
+        product = signature_matrix[a[start:stop]].multiply(signature_matrix[b[start:stop]])
+        intersection[start:stop] = np.asarray(product.sum(axis=1)).ravel()
+    overlap[valid] = intersection / np.maximum(1, np.minimum(signature_sizes[a], signature_sizes[b]))
+    return overlap
 
 
 def build_cross_view_matching_graph(
@@ -492,79 +575,84 @@ def build_cross_view_matching_graph(
     per_mask_edges = defaultdict(list)
     view_pair_edges = defaultdict(list)
 
-    for i, desc_i in enumerate(all_mask_descriptors):
-        feat_i = desc_i['feature']
-        for j in range(i + 1, n_masks):
-            desc_j = all_mask_descriptors[j]
+    if n_masks == 0:
+        return {}, 0
 
-            feat_j = desc_j['feature']
+    # --- Candidate edges (vectorized; same semantics as the original pairwise loop) ---
+    mask_features = torch.stack([desc["feature"].detach().float().cpu() for desc in all_mask_descriptors])
+    normed_features = F.normalize(mask_features, p=2, dim=1, eps=1e-8)
+    view_ids = np.asarray([desc["view_idx"] for desc in all_mask_descriptors], dtype=np.int64)
+    signature_matrix, signature_sizes = _build_signature_matrix(all_mask_descriptors, mask_geometry_signatures)
+    has_signature = signature_sizes > 0
 
-            similarity = torch.nn.functional.cosine_similarity(
-                feat_i.unsqueeze(0), feat_j.unsqueeze(0)
-            ).item()
+    # Smallest similarity that can still yield an accepted edge.
+    min_similarity = float(similarity_threshold)
+    if signature_matrix is not None:
+        min_similarity = min(min_similarity, float(geometry_semantic_floor))
+    if same_view_threshold is not None:
+        min_similarity = min(min_similarity, float(same_view_threshold))
 
-            same_view = (desc_i['view_idx'] == desc_j['view_idx'])
-            if same_view and same_view_threshold is None:
-                continue
-            if (
-                not same_view
-                and max_view_gap is not None
-                and max_view_gap > 0
-                and abs(desc_i['view_idx'] - desc_j['view_idx']) > max_view_gap
-            ):
-                continue
+    cand_i, cand_j, cand_sim = [], [], []
+    block = 1024
+    for start in range(0, n_masks, block):
+        stop = min(start + block, n_masks)
+        sim_block = (normed_features[start:stop] @ normed_features.T).numpy()
+        rows, cols = np.nonzero(sim_block >= min_similarity)  # row-major -> lexicographic (i, j)
+        keep = cols > rows + start
+        rows, cols = rows[keep], cols[keep]
+        cand_i.append(rows + start)
+        cand_j.append(cols)
+        cand_sim.append(sim_block[rows, cols].astype(np.float64))
+    cand_i = np.concatenate(cand_i)
+    cand_j = np.concatenate(cand_j)
+    cand_sim = np.concatenate(cand_sim)
 
-            threshold = same_view_threshold if same_view else similarity_threshold
-            geometry_overlap = 0.0
-            has_geometry = False
-            if mask_geometry_signatures and not same_view:
-                key_i = (desc_i["view_idx"], desc_i["local_mask_id"])
-                key_j = (desc_j["view_idx"], desc_j["local_mask_id"])
-                sig_i = mask_geometry_signatures.get(key_i)
-                sig_j = mask_geometry_signatures.get(key_j)
-                if sig_i is not None and sig_j is not None and len(sig_i) > 0 and len(sig_j) > 0:
-                    has_geometry = True
-                    if len(sig_i) < len(sig_j):
-                        intersection = sum(1 for item in sig_i if item in sig_j)
-                    else:
-                        intersection = sum(1 for item in sig_j if item in sig_i)
-                    geometry_overlap = intersection / max(1, min(len(sig_i), len(sig_j)))
+    same_view = view_ids[cand_i] == view_ids[cand_j]
+    keep = np.ones(cand_i.shape[0], dtype=bool)
+    if same_view_threshold is None:
+        keep &= ~same_view
+    if max_view_gap is not None and max_view_gap > 0:
+        keep &= same_view | (np.abs(view_ids[cand_i] - view_ids[cand_j]) <= max_view_gap)
+    cand_i, cand_j, cand_sim, same_view = cand_i[keep], cand_j[keep], cand_sim[keep], same_view[keep]
 
-            if has_geometry and not same_view:
-                combined_score = (
-                    (1.0 - geometry_weight) * similarity
-                    + geometry_weight * geometry_overlap
-                )
-                accept = (
-                    (similarity > threshold and geometry_overlap > 0.0)
-                    or (
-                        geometry_overlap >= geometry_threshold
-                        and similarity >= geometry_semantic_floor
-                    )
-                )
-                edge_score = combined_score
-            else:
-                accept = similarity > threshold
-                edge_score = similarity
+    thresholds = np.where(
+        same_view,
+        float(same_view_threshold) if same_view_threshold is not None else np.inf,
+        float(similarity_threshold),
+    )
+    has_geometry = (~same_view) & has_signature[cand_i] & has_signature[cand_j]
+    geometry_overlap = np.zeros(cand_i.shape[0], dtype=np.float64)
+    if has_geometry.any():
+        geometry_overlap[has_geometry] = _pairwise_geometry_overlap(
+            signature_matrix, signature_sizes, cand_i[has_geometry], cand_j[has_geometry]
+        )
 
-            # Apply threshold
-            if accept:
-                edge = (i, j, edge_score, similarity, geometry_overlap)
-                if (
-                    has_geometry
-                    and not same_view
-                    and geometry_overlap >= geometry_threshold
-                    and similarity >= geometry_semantic_floor
-                ):
-                    # Keep strong 3D co-visibility links even if top-k / view-pair
-                    # pruning would otherwise discard them. These bridge edges are
-                    # what let short per-view tracks form long object-consistent IDs.
-                    geometry_bridge_edges.append(edge)
-                if one_to_one_per_view_pair and not same_view:
-                    view_key = (min(desc_i['view_idx'], desc_j['view_idx']), max(desc_i['view_idx'], desc_j['view_idx']))
-                    view_pair_edges[view_key].append(edge)
-                else:
-                    edges.append(edge)
+    strong_geometry = (geometry_overlap >= geometry_threshold) & (cand_sim >= geometry_semantic_floor)
+    accept = np.where(
+        has_geometry,
+        ((cand_sim > thresholds) & (geometry_overlap > 0.0)) | strong_geometry,
+        cand_sim > thresholds,
+    )
+    edge_scores = np.where(
+        has_geometry,
+        (1.0 - geometry_weight) * cand_sim + geometry_weight * geometry_overlap,
+        cand_sim,
+    )
+    is_bridge = has_geometry & strong_geometry
+
+    for k in np.nonzero(accept)[0]:
+        i, j = int(cand_i[k]), int(cand_j[k])
+        edge = (i, j, float(edge_scores[k]), float(cand_sim[k]), float(geometry_overlap[k]))
+        if is_bridge[k]:
+            # Keep strong 3D co-visibility links even if top-k / view-pair
+            # pruning would otherwise discard them. These bridge edges are
+            # what let short per-view tracks form long object-consistent IDs.
+            geometry_bridge_edges.append(edge)
+        if one_to_one_per_view_pair and not same_view[k]:
+            view_key = (int(min(view_ids[i], view_ids[j])), int(max(view_ids[i], view_ids[j])))
+            view_pair_edges[view_key].append(edge)
+        else:
+            edges.append(edge)
 
     if one_to_one_per_view_pair:
         for _, candidates in view_pair_edges.items():
@@ -630,30 +718,6 @@ def build_cross_view_matching_graph(
         root = find(i)
         clusters[root].append(i)
 
-    def _geometry_overlap_for_indices(idx_a, idx_b):
-        desc_a = all_mask_descriptors[idx_a]
-        desc_b = all_mask_descriptors[idx_b]
-        if desc_a["view_idx"] == desc_b["view_idx"]:
-            return 0.0
-        key_a = (desc_a["view_idx"], desc_a["local_mask_id"])
-        key_b = (desc_b["view_idx"], desc_b["local_mask_id"])
-        sig_a = mask_geometry_signatures.get(key_a) if mask_geometry_signatures else None
-        sig_b = mask_geometry_signatures.get(key_b) if mask_geometry_signatures else None
-        if sig_a is None or sig_b is None or len(sig_a) == 0 or len(sig_b) == 0:
-            return 0.0
-        if len(sig_a) < len(sig_b):
-            intersection = sum(1 for item in sig_a if item in sig_b)
-        else:
-            intersection = sum(1 for item in sig_b if item in sig_a)
-        return intersection / max(1, min(len(sig_a), len(sig_b)))
-
-    def _semantic_similarity_for_indices(idx_a, idx_b):
-        feat_a = all_mask_descriptors[idx_a]["feature"]
-        feat_b = all_mask_descriptors[idx_b]["feature"]
-        return torch.nn.functional.cosine_similarity(
-            feat_a.unsqueeze(0), feat_b.unsqueeze(0)
-        ).item()
-
     def _split_cluster_by_geometry(cluster_members):
         if (
             not split_disconnected_geometry
@@ -679,26 +743,36 @@ def build_cross_view_matching_graph(
             local_parent[ra] = rb
             local_views[rb].update(local_views[ra])
 
-        high_semantic_threshold = max(0.90, similarity_threshold + 0.15)
-        for offset, idx_a in enumerate(cluster_members):
-            desc_a = all_mask_descriptors[idx_a]
-            key_a = (desc_a["view_idx"], desc_a["local_mask_id"])
-            has_sig_a = key_a in mask_geometry_signatures
-            for idx_b in cluster_members[offset + 1:]:
-                desc_b = all_mask_descriptors[idx_b]
-                if desc_a["view_idx"] == desc_b["view_idx"]:
-                    continue
+        # Pairwise overlaps / similarities for this cluster, computed once.
+        members = np.asarray(cluster_members, dtype=np.int64)
+        member_sizes = signature_sizes[members]
+        if signature_matrix is None:
+            overlaps = np.zeros((len(members), len(members)), dtype=np.float64)
+        else:
+            member_rows = signature_matrix[members]
+            intersections = (member_rows @ member_rows.T).toarray()
+            min_sizes = np.maximum(1, np.minimum(member_sizes[:, None], member_sizes[None, :]))
+            overlaps = np.where(
+                (member_sizes[:, None] > 0) & (member_sizes[None, :] > 0),
+                intersections / min_sizes,
+                0.0,
+            )
+        member_features = normed_features[torch.from_numpy(members)]
+        similarities = (member_features @ member_features.T).numpy()
+        member_views = view_ids[members]
+        member_has_sig = has_signature[members]
 
-                key_b = (desc_b["view_idx"], desc_b["local_mask_id"])
-                has_sig_b = key_b in mask_geometry_signatures
-                geometry_overlap = _geometry_overlap_for_indices(idx_a, idx_b)
-                if geometry_overlap >= geometry_threshold:
+        high_semantic_threshold = max(0.90, similarity_threshold + 0.15)
+        for a_pos, idx_a in enumerate(cluster_members):
+            for b_pos in range(a_pos + 1, len(cluster_members)):
+                idx_b = cluster_members[b_pos]
+                if member_views[a_pos] == member_views[b_pos]:
+                    continue
+                if overlaps[a_pos, b_pos] >= geometry_threshold:
                     local_union(idx_a, idx_b)
                     continue
-
-                if not (has_sig_a and has_sig_b):
-                    similarity = _semantic_similarity_for_indices(idx_a, idx_b)
-                    if similarity >= high_semantic_threshold:
+                if not (member_has_sig[a_pos] and member_has_sig[b_pos]):
+                    if similarities[a_pos, b_pos] >= high_semantic_threshold:
                         local_union(idx_a, idx_b)
 
         split_groups = defaultdict(list)
@@ -867,7 +941,7 @@ def refine_matching_with_multiview_consensus(
 def lift_feature_field_masks_to_gaussians(
     gaussians_xyz,
     cameras,
-    feature_field_views: Dict[str, MaskFeatureViewData],
+    feature_field_views: Dict[str, FeatureFieldViewData],
     variance_threshold=0.05,
     min_views=2,
     variance_alpha=2.0,
@@ -909,6 +983,11 @@ def lift_feature_field_masks_to_gaussians(
 
     if not view_entries:
         raise ValueError("No matching feature-field views were found for the provided cameras.")
+
+    # Order views by image name (capture order for video/COLMAP sequences). Training
+    # cameras arrive shuffled, which would make `matching_max_view_gap` select random
+    # view pairs instead of temporal neighbours.
+    view_entries.sort(key=lambda entry: entry[1].image_name)
 
     feature_dim = view_entries[0][2].feature_dim
     mask_geometry_signatures = None
@@ -963,7 +1042,7 @@ def lift_feature_field_masks_to_gaussians(
                 min_consensus_views=min_consensus_views
             )
         else:
-            print(f"Skip multi-view refinement")
+            print("Skip multi-view refinement")
     else:
         # Original greedy matching (fallback)
         local_to_global_map = {}  # (view_idx, local_mask_id) -> global_mask_id
@@ -1013,10 +1092,9 @@ def lift_feature_field_masks_to_gaussians(
 
     accumulated_features = torch.zeros(N, feature_dim, device=device)
     accumulated_weights = torch.zeros(N, 1, device=device)
-    view_count = torch.zeros(N)
+    view_count = torch.zeros(N, device=device)
 
-    mask_id_votes = {}  # gaussian_idx -> {global_mask_id: weighted score}
-    mask_id_vote_counts = {}  # gaussian_idx -> {global_mask_id: raw vote count}
+    vote_accumulator = SparseVoteAccumulator(num_ids=max(1, global_mask_count), device=device)
 
     for local_idx, (cam_idx, camera, view_data) in enumerate(view_entries):
         tensors_on_device = view_data.to_device(device)
@@ -1024,8 +1102,14 @@ def lift_feature_field_masks_to_gaussians(
         mask_features = tensors_on_device["features"]
         mask_areas = tensors_on_device.get("areas", None)
 
-        if mask_features.shape[0] == 0:
+        num_local_masks = int(mask_features.shape[0])
+        if num_local_masks == 0:
             continue
+
+        # (local mask id) -> (global mask id) lookup table for this view; -1 = unmapped.
+        local_to_global_lut = torch.full((num_local_masks,), -1, dtype=torch.long, device=device)
+        for local_mask_id in range(num_local_masks):
+            local_to_global_lut[local_mask_id] = int(local_to_global_map.get((local_idx, local_mask_id), -1))
 
         batch_size = 30000
         num_batches = (N + batch_size - 1) // batch_size
@@ -1038,10 +1122,6 @@ def lift_feature_field_masks_to_gaussians(
                 view_data.height,
                 batch_size=batch_size,
             )
-
-        sampled_features_full = torch.zeros(N, feature_dim)
-        weights_full = torch.zeros(N)
-        valid_mask_full = torch.zeros(N, dtype=torch.bool)
 
         for batch_idx in range(num_batches):
             start_idx = batch_idx * batch_size
@@ -1066,6 +1146,9 @@ def lift_feature_field_masks_to_gaussians(
             valid_mask_batch = valid_mask_batch & has_region
 
             valid_batch_indices = torch.where(valid_mask_batch)[0]
+            if valid_batch_indices.numel() == 0:
+                continue
+
             valid_region_ids = region_ids_batch[valid_batch_indices].long()
             area_vote_weights = compute_area_vote_weights(
                 mask_areas,
@@ -1073,76 +1156,36 @@ def lift_feature_field_masks_to_gaussians(
                 area_alpha=float(mask_vote_area_alpha),
                 max_weight=float(mask_vote_max_weight),
             )
-            for vote_offset, local_idx_in_batch in enumerate(valid_batch_indices):
-                gaussian_idx = (start_idx + local_idx_in_batch).item()
-                local_mask_id = region_ids_batch[local_idx_in_batch].item()
+            mapped_global_ids = local_to_global_lut[valid_region_ids]
+            mapped = mapped_global_ids >= 0
+            vote_accumulator.add(
+                valid_batch_indices[mapped] + start_idx,
+                mapped_global_ids[mapped],
+                area_vote_weights.to(device)[mapped],
+            )
 
-                # Convert local mask ID to global mask ID
-                view_idx = local_idx  # This is the view index in view_entries
-                key = (view_idx, local_mask_id)
-                mapped_global_mask_id = local_to_global_map.get(key, -1)
-
-                # Skip if no global mapping found
-                if mapped_global_mask_id < 0:
-                    continue
-
-                if gaussian_idx not in mask_id_votes:
-                    mask_id_votes[gaussian_idx] = {}
-                    mask_id_vote_counts[gaussian_idx] = {}
-                if mapped_global_mask_id not in mask_id_votes[gaussian_idx]:
-                    mask_id_votes[gaussian_idx][mapped_global_mask_id] = 0.0
-                    mask_id_vote_counts[gaussian_idx][mapped_global_mask_id] = 0
-                mask_id_votes[gaussian_idx][mapped_global_mask_id] += float(area_vote_weights[vote_offset].item())
-                mask_id_vote_counts[gaussian_idx][mapped_global_mask_id] += 1
-
-            if valid_mask_batch.any():
-                weights_batch = compute_mask_lifting_weights(batch_xyz, camera, depths_batch, valid_mask_batch)
-            else:
-                weights_batch = torch.zeros_like(valid_mask_batch, dtype=torch.float32, device=device)
-
-            sampled_features_full[start_idx:end_idx] = sampled_features_batch.detach().cpu()
-            weights_full[start_idx:end_idx] = weights_batch.detach().cpu()
-            valid_mask_full[start_idx:end_idx] = valid_mask_batch.detach().cpu()
+            weights_batch = compute_mask_lifting_weights(batch_xyz, camera, depths_batch, valid_mask_batch)
+            accumulated_features[start_idx:end_idx] += sampled_features_batch * weights_batch.unsqueeze(1)
+            accumulated_weights[start_idx:end_idx] += weights_batch.unsqueeze(1)
+            view_count[start_idx:end_idx] += valid_mask_batch.float()
 
             del points_2d_batch, depths_batch, valid_mask_batch, sampled_features_batch, has_region, weights_batch
+
+        del depth_buffer
+        _clear_view_device_cache(view_data, device)
+        if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        valid_indices = torch.where(valid_mask_full)[0]
-        if valid_indices.numel() == 0:
-            continue
-
-        view_count[valid_indices] += 1
-
-        weighted_features = sampled_features_full * weights_full.unsqueeze(1)
-        accumulated_features += weighted_features.to(device)
-        accumulated_weights += weights_full.unsqueeze(1).to(device)
-
-        del sampled_features_full, weights_full, valid_mask_full, valid_indices, weighted_features, depth_buffer
-        _clear_view_device_cache(view_data, device)
-        torch.cuda.empty_cache()
-
+    view_count = view_count.cpu()
     gaussian_features = accumulated_features / (accumulated_weights + 1e-6)
-    gaussian_mask_ids = torch.full((N,), -1, dtype=torch.long)
-
-    rejected_by_confidence = 0
-    for gaussian_idx, votes in mask_id_votes.items():
-        if votes:
-            sorted_votes = sorted(votes.items(), key=lambda item: item[1], reverse=True)
-            best_mask_id, best_score = sorted_votes[0]
-            second_score = sorted_votes[1][1] if len(sorted_votes) > 1 else 0.0
-            total_score = sum(votes.values())
-            raw_count = mask_id_vote_counts.get(gaussian_idx, {}).get(best_mask_id, 0)
-
-            score_ratio = best_score / max(total_score, 1e-6)
-            score_margin = (best_score - second_score) / max(total_score, 1e-6)
-            if (
-                raw_count >= int(mask_vote_min_count)
-                and score_ratio >= float(mask_vote_min_score_ratio)
-                and score_margin >= float(mask_vote_min_margin)
-            ):
-                gaussian_mask_ids[gaussian_idx] = best_mask_id
-            else:
-                rejected_by_confidence += 1
+    gaussian_mask_ids, rejected_by_confidence = resolve_mask_id_votes(
+        vote_accumulator,
+        num_points=N,
+        min_count=int(mask_vote_min_count),
+        min_score_ratio=float(mask_vote_min_score_ratio),
+        min_margin=float(mask_vote_min_margin),
+    )
+    gaussian_mask_ids = gaussian_mask_ids.cpu()
 
     voted_mask_ids = gaussian_mask_ids.clone()
     num_voted = (voted_mask_ids >= 0).sum().item()
@@ -1230,9 +1273,9 @@ def lift_feature_field_masks_to_gaussians(
         gaussian_mask_ids = voted_mask_ids
         gaussian_mask_ids[view_count < min_views] = -1
 
-    feature_variance = feature_variance.cuda()
-    reliability_weights = reliability_weights.cuda()
-    reliable_mask = reliable_mask.cuda()
+    feature_variance = feature_variance.to(device)
+    reliability_weights = reliability_weights.to(device)
+    reliable_mask = reliable_mask.to(device)
 
     finite_variance = feature_variance[torch.isfinite(feature_variance)]
     mean_variance = finite_variance.mean().item() if finite_variance.numel() > 0 else float("inf")

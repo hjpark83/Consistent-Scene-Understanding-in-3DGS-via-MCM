@@ -17,7 +17,6 @@ from utils.sh_utils import RGB2SH
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
-from scipy.spatial import KDTree
 
 class GaussianModel:
 
@@ -153,7 +152,7 @@ class GaussianModel:
                 self.dino_feature_dim,
                 self.dino_reliability_weights,
             ) = model_args
-            self.dino_target_features = self._dino_features.detach().clone()
+            self.dino_target_features = self._dino_features.detach().cpu().clone()
             self.mask_ids = torch.empty(0, dtype=torch.long, device=self._xyz.device)
         else:
             (
@@ -174,14 +173,18 @@ class GaussianModel:
                 self.dino_feature_dim,
             ) = model_args
             self.dino_reliability_weights = torch.ones(self._xyz.shape[0], device="cuda")
-            self.dino_target_features = self._dino_features.detach().clone() if self._dino_features.numel() > 0 else torch.empty(0)
+            self.dino_target_features = self._dino_features.detach().cpu().clone() if self._dino_features.numel() > 0 else torch.empty(0)
             self.mask_ids = torch.empty(0, dtype=torch.long, device=self._xyz.device)
+        if isinstance(self.dino_target_features, torch.Tensor) and self.dino_target_features.numel() > 0:
+            self.dino_target_features = self.dino_target_features.detach().cpu()
         if isinstance(self.mask_ids, torch.Tensor) and self.mask_ids.numel() > 0:
             self.mask_ids = self.mask_ids.to(self._xyz.device).long()
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)
+        for param_group in self.optimizer.param_groups:
+            param_group["foreach"] = False
 
     @property
     def get_scaling(self):
@@ -263,13 +266,20 @@ class GaussianModel:
             random_features = torch.randn(N, feature_dim, device="cuda") * 0.01
             self._dino_features = nn.Parameter(random_features.requires_grad_(requires_grad))
             self.dino_reliability_weights = torch.ones(N, device="cuda")
-        self.dino_target_features = self._dino_features.detach().clone()
+        self.dino_target_features = self._dino_features.detach().cpu().clone()
 
     def set_dino_feature_targets(self, target_features, reliability_weights=None):
         if target_features is None or target_features.numel() == 0:
-            self.dino_target_features = torch.empty(0, device=self.get_xyz.device)
+            self.dino_target_features = torch.empty(0)
         else:
-            self.dino_target_features = target_features.detach().to(self.get_xyz.device)
+            same_source = (
+                target_features.device == self._dino_features.device
+                and target_features.data_ptr() == self._dino_features.data_ptr()
+                and self.dino_target_features.shape == target_features.shape
+                and self.dino_target_features.device.type == "cpu"
+            )
+            if not same_source:
+                self.dino_target_features = target_features.detach().cpu()
 
         if reliability_weights is not None:
             self.dino_reliability_weights = reliability_weights.detach().to(self.get_xyz.device)
@@ -292,180 +302,12 @@ class GaussianModel:
         if hasattr(self, '_dino_features') and self._dino_features.numel() > 0:
             l.append({'params': [self._dino_features], 'lr': training_args.feature_lr / 2.0, "name": "dino_features"})
 
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15, foreach=False)
         self.xyz_scheduler_args = get_expon_lr_func(lr_init=training_args.position_lr_init*self.spatial_lr_scale,
                                                     lr_final=training_args.position_lr_final*self.spatial_lr_scale,
                                                     lr_delay_mult=training_args.position_lr_delay_mult,
                                                     max_steps=training_args.position_lr_max_steps)
     
-    def finetune_setup(self, training_args, mask3d):
-        # Define a function that applies the mask to the gradients
-        def mask_hook(grad):
-            return grad * mask3d
-        def mask_hook2(grad):
-            return grad * mask3d.squeeze(-1)
-        
-
-        # Register the hook to the parameter (only once!)
-        hook_xyz = self._xyz.register_hook(mask_hook2)
-        hook_dc = self._features_dc.register_hook(mask_hook)
-        hook_rest = self._features_rest.register_hook(mask_hook)
-        hook_opacity = self._opacity.register_hook(mask_hook2)
-        hook_scaling = self._scaling.register_hook(mask_hook2)
-        hook_rotation = self._rotation.register_hook(mask_hook2)
-
-        self._objects_dc.requires_grad = False
-
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
-        self.percent_dense = training_args.percent_dense
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        
-        l = [
-            {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
-            {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
-            {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
-            {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
-            {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
-            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
-            {'params': [self._objects_dc], 'lr': training_args.feature_lr, "name": "obj_dc"},
-        ]
-
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
-
-    def removal_setup(self, training_args, mask3d):
-
-        mask3d = ~mask3d.bool().squeeze()
-
-        # Extracting subsets using the mask
-        xyz_sub = self._xyz[mask3d].detach()
-        features_dc_sub = self._features_dc[mask3d].detach()
-        features_rest_sub = self._features_rest[mask3d].detach()
-        opacity_sub = self._opacity[mask3d].detach()
-        scaling_sub = self._scaling[mask3d].detach()
-        rotation_sub = self._rotation[mask3d].detach()
-        objects_dc_sub = self._objects_dc[mask3d].detach()
-
-
-        def set_requires_grad(tensor, requires_grad):
-            """Returns a new tensor with the specified requires_grad setting."""
-            return tensor.detach().clone().requires_grad_(requires_grad)
-
-        # Construct nn.Parameters with specified gradients
-        self._xyz = nn.Parameter(set_requires_grad(xyz_sub, False))
-        self._features_dc = nn.Parameter(set_requires_grad(features_dc_sub, False))
-        self._features_rest = nn.Parameter(set_requires_grad(features_rest_sub, False))
-        self._opacity = nn.Parameter(set_requires_grad(opacity_sub, False))
-        self._scaling = nn.Parameter(set_requires_grad(scaling_sub, False))
-        self._rotation = nn.Parameter(set_requires_grad(rotation_sub, False))
-        self._objects_dc = nn.Parameter(set_requires_grad(objects_dc_sub, False))
-
-
-    def inpaint_setup(self, training_args, mask3d):
-
-        def initialize_new_features(features, num_new_points, mask_xyz_values, distance_threshold=0.25, max_distance_threshold=1, k=5):
-            """Initialize new points for multiple features based on neighbouring points in the remaining area."""
-            new_features = {}
-            
-            if num_new_points == 0:
-                for key in features:
-                    new_features[key] = torch.empty((0, *features[key].shape[1:]), device=features[key].device)
-                return new_features
-
-            # Get remaining points from features
-            remaining_xyz_values = features["xyz"]
-            remaining_xyz_values_np = remaining_xyz_values.cpu().numpy()
-            
-            # Build a KD-Tree for fast nearest-neighbor lookup
-            kdtree = KDTree(remaining_xyz_values_np)
-            
-            # Sample random points from mask_xyz_values as query points
-            mask_xyz_values_np = mask_xyz_values.cpu().numpy()
-            query_points = mask_xyz_values_np
-
-            # Find the k nearest neighbors in the remaining points for each query point
-            distances, indices = kdtree.query(query_points, k=k)
-            selected_indices = indices
-
-            # Initialize new points for each feature
-            for key, feature in features.items():
-                # Convert feature to numpy array
-                feature_np = feature.cpu().numpy()
-                
-                # If we have valid neighbors, calculate the mean of neighbor points
-                if feature_np.ndim == 2:
-                    neighbor_points = feature_np[selected_indices]
-                elif feature_np.ndim == 3:
-                    neighbor_points = feature_np[selected_indices, :, :]
-                else:
-                    raise ValueError(f"Unsupported feature dimension: {feature_np.ndim}")
-                new_points_np = np.mean(neighbor_points, axis=1)
-                
-                # Convert back to tensor
-                new_features[key] = torch.tensor(new_points_np, device=feature.device, dtype=feature.dtype)
-            
-            return new_features['xyz'], new_features['features_dc'], new_features['scaling'], new_features['objects_dc'], new_features['features_rest'], new_features['opacity'], new_features['rotation']
-        
-        mask3d = ~mask3d.bool().squeeze()
-        mask_xyz_values = self._xyz[~mask3d]
-
-        # Extracting subsets using the mask
-        xyz_sub = self._xyz[mask3d].detach()
-        features_dc_sub = self._features_dc[mask3d].detach()
-        features_rest_sub = self._features_rest[mask3d].detach()
-        opacity_sub = self._opacity[mask3d].detach()
-        scaling_sub = self._scaling[mask3d].detach()
-        rotation_sub = self._rotation[mask3d].detach()
-        objects_dc_sub = self._objects_dc[mask3d].detach()
-
-        # Add new points with random initialization
-        sub_features = {
-            'xyz': xyz_sub,
-            'features_dc': features_dc_sub,
-            'scaling': scaling_sub,
-            'objects_dc': objects_dc_sub,
-            'features_rest': features_rest_sub,
-            'opacity': opacity_sub,
-            'rotation': rotation_sub,
-        }
-
-        num_new_points = len(mask_xyz_values)
-        with torch.no_grad():
-            new_xyz, new_features_dc, new_scaling, new_objects_dc, new_features_rest, new_opacity, new_rotation = initialize_new_features(sub_features, num_new_points, mask_xyz_values)
-
-
-        def set_requires_grad(tensor, requires_grad):
-            """Returns a new tensor with the specified requires_grad setting."""
-            return tensor.detach().clone().requires_grad_(requires_grad)
-
-        # Construct nn.Parameters with specified gradients
-        self._xyz = nn.Parameter(torch.cat([set_requires_grad(xyz_sub, False), set_requires_grad(new_xyz, True)]))
-        self._features_dc = nn.Parameter(torch.cat([set_requires_grad(features_dc_sub, False), set_requires_grad(new_features_dc, True)]))
-        self._features_rest = nn.Parameter(torch.cat([set_requires_grad(features_rest_sub, False), set_requires_grad(new_features_rest, True)]))
-        self._opacity = nn.Parameter(torch.cat([set_requires_grad(opacity_sub, False), set_requires_grad(new_opacity, True)]))
-        self._scaling = nn.Parameter(torch.cat([set_requires_grad(scaling_sub, False), set_requires_grad(new_scaling, True)]))
-        self._rotation = nn.Parameter(torch.cat([set_requires_grad(rotation_sub, False), set_requires_grad(new_rotation, True)]))
-        self._objects_dc = nn.Parameter(torch.cat([set_requires_grad(objects_dc_sub, False), set_requires_grad(new_objects_dc, True)]))
-
-        # for optimize
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
-        self.percent_dense = training_args.percent_dense
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-
-        # Setup optimizer. Only the new points will have gradients.
-        l = [
-            {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
-            {'params': [self._features_dc], 'lr': training_args.feature_lr, "name": "f_dc"},
-            {'params': [self._features_rest], 'lr': training_args.feature_lr / 20.0, "name": "f_rest"},
-            {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
-            {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
-            {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
-            {'params': [self._objects_dc], 'lr': training_args.feature_lr, "name": "obj_dc"}  # Assuming there's a learning rate for objects_dc in training_args
-        ]
-
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
-
     def update_learning_rate(self, iteration):
         ''' Learning rate scheduling per step '''
         for param_group in self.optimizer.param_groups:
@@ -517,12 +359,14 @@ class GaussianModel:
             mask_ids = self.mask_ids.detach().cpu().numpy().reshape(-1, 1)  # (N, 1)
             parts.append(mask_ids)
 
-        attributes = np.concatenate(parts, axis=1)
+        attributes = np.ascontiguousarray(np.concatenate(parts, axis=1), dtype=np.float32)
 
         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+        assert attributes.shape[1] == len(dtype_full)
 
-        elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        elements[:] = list(map(tuple, attributes))
+        # Every field is f4, so each row is already a structured record: view it instead of building a Python tuple
+        # per Gaussian (with 384-d DINO features that list takes tens of GB of RAM for a few million Gaussians).
+        elements = attributes.view(dtype_full).reshape(-1)
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
 
@@ -577,7 +421,7 @@ class GaussianModel:
                 dino_features[:, idx] = np.asarray(plydata.elements[0][attr_name])
             self._dino_features = nn.Parameter(torch.tensor(dino_features, dtype=torch.float, device="cuda").requires_grad_(True))
             self.dino_feature_dim = len(dino_names)
-            self.dino_target_features = self._dino_features.detach().clone()
+            self.dino_target_features = self._dino_features.detach().cpu().clone()
         else:
             self._dino_features = torch.empty(0)
             self.dino_feature_dim = 0
@@ -649,7 +493,7 @@ class GaussianModel:
         if self.dino_reliability_weights.numel() > 0:
             self.dino_reliability_weights = self.dino_reliability_weights[valid_points_mask]
         if self.dino_target_features.numel() > 0:
-            self.dino_target_features = self.dino_target_features[valid_points_mask]
+            self.dino_target_features = self.dino_target_features[valid_points_mask.detach().cpu()]
         if hasattr(self, 'mask_ids') and self.mask_ids.numel() > 0:
             mask_ids_device = self.mask_ids.to(valid_points_mask.device)
             self.mask_ids = mask_ids_device[valid_points_mask]
@@ -751,7 +595,8 @@ class GaussianModel:
             new_dino_features = self._dino_features[selected_pts_mask].repeat(N, 1)
         new_dino_targets = None
         if self.dino_target_features.numel() > 0:
-            new_dino_targets = self.dino_target_features[selected_pts_mask].repeat(N, 1)
+            target_mask = selected_pts_mask.detach().cpu()
+            new_dino_targets = self.dino_target_features[target_mask].repeat(N, 1)
 
         new_mask_ids = None
         if hasattr(self, 'mask_ids') and self.mask_ids.numel() > 0:
@@ -785,7 +630,8 @@ class GaussianModel:
             new_dino_features = self._dino_features[selected_pts_mask]
         new_dino_targets = None
         if self.dino_target_features.numel() > 0:
-            new_dino_targets = self.dino_target_features[selected_pts_mask]
+            target_mask = selected_pts_mask.detach().cpu()
+            new_dino_targets = self.dino_target_features[target_mask]
 
         new_mask_ids = None
         if hasattr(self, 'mask_ids') and self.mask_ids.numel() > 0:
